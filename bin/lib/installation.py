@@ -19,6 +19,7 @@ from lib.installable.git import BitbucketInstallable, GitHubInstallable, GitLabI
 from lib.installable.go import GoInstallable
 from lib.installable.go_module import GoModuleInstallable
 from lib.installable.installable import SingleFileInstallable
+from lib.installable.opam_package import OpamPackageInstallable
 from lib.installable.python import PipInstallable, UvInstallable
 from lib.installable.rust import CratesIOInstallable, RustInstallable
 from lib.installable.script import ScriptInstallable
@@ -106,6 +107,7 @@ _INSTALLER_TYPES = {
     "edg-nightly": EdgNightlyInstallable,
     "go": GoInstallable,
     "gomod": GoModuleInstallable,
+    "opam": OpamPackageInstallable,
 }
 
 

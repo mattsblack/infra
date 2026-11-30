@@ -42,7 +42,7 @@ versions to build. Any additional fields (e.g., `module`, `import_path`)
 are language-specific and read by the builder via `LibraryBuildConfig`.
 
 Existing language sections to reference: `c++` (cmake/make), `rust`
-(cargo/cratesio), `fortran` (fpm), `go` (gomod).
+(cargo/cratesio), `fortran` (fpm), `go` (gomod), `ocaml` (opam).
 
 ### 2. Create an installable class
 
@@ -96,6 +96,7 @@ token, so deferring the login until after the build will send
 
 Existing builders to reference:
 - `bin/lib/go_library_builder.py` -- Go (GOCACHE delta capture)
+- `bin/lib/ocaml_library_builder.py` -- OCaml (opam with an ocaml-system switch)
 - `bin/lib/rust_library_builder.py` -- Rust (Cargo)
 - `bin/lib/fortran_library_builder.py` -- Fortran (FPM)
 - `bin/lib/library_builder.py` -- C++ (cmake/make)

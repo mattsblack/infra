@@ -3774,6 +3774,22 @@ libraries:
       - v1.27.1
       - v1.28.0
       type: gomod
+  ocaml:
+    containers:
+      build_type: opam
+      targets:
+      - '3.14'
+      type: opam
+    fmt:
+      build_type: opam
+      targets:
+      - 0.9.0
+      type: opam
+    yojson:
+      build_type: opam
+      targets:
+      - 2.2.2
+      type: opam
   rust:
     ahash:
       build_type: cargo

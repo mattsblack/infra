@@ -225,6 +225,15 @@ tools:
     - chmod +x fpm
     targets:
     - 0.9.0
+  opam:
+    # Used by the OCaml library builder (bin/lib/ocaml_library_builder.py)
+    type: singleFile
+    dir: opam-{{name}}
+    check_exe: opam --version
+    filename: opam
+    url: https://github.com/ocaml/opam/releases/download/{{name}}/opam-{{name}}-x86_64-linux
+    targets:
+      - 2.3.0
   baksmali:
     type: singleFile
     dir: baksmali-{{name}}

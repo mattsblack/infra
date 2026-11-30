@@ -114,6 +114,9 @@ compiler:
     golang:
         version: ANY
         libcxx: ANY
+    ocaml:
+        version: ANY
+        libcxx: ANY
     tinygo:
         version: ANY
         libcxx: ANY

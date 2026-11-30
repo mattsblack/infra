@@ -20,6 +20,7 @@ from lib.library_build_config import LibraryBuildConfig
 from lib.library_builder import LibraryBuilder
 from lib.library_platform import LibraryPlatform
 from lib.nightly_versions import NightlyVersions
+from lib.ocaml_library_builder import OCamlLibraryBuilder
 from lib.rust_library_builder import RustLibraryBuilder
 from lib.staging import StagingDir
 
@@ -337,6 +338,11 @@ class Installable:
                 _LOGGER, self.language, self.context[-1], self.target_name, self.install_context, self.build_config
             )
             return gbuilder.makebuild(buildfor)
+        elif self.build_config.build_type == "opam":
+            obuilder = OCamlLibraryBuilder(
+                _LOGGER, self.language, self.context[-1], self.target_name, self.install_context, self.build_config
+            )
+            return obuilder.makebuild(buildfor)
         raise RuntimeError(f"Unsupported build_type ${self.build_config.build_type}")
 
     @property
