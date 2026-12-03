@@ -447,7 +447,7 @@ The `ce compiler-routing` command group provides functionality to manage compile
 ### Routing Strategies by Environment
 
 - **Queue Environments**: prod, staging, beta → Route to SQS queues
-- **URL Environments**: winprod, winstaging, wintest, gpu, aarch64prod, aarch64staging, runner → Forward directly to environment URLs
+- **URL Environments**: winprod, winstaging, wintest, gpu, aarch64prod, aarch64staging, profileprod, profilestaging, runner → Forward directly to environment URLs
 
 ## Go Standard Library Management
 
@@ -566,6 +566,7 @@ The codebase supports multiple environments defined in `lib/env.py`:
 - `GPU`, `GPU_RUNNER`, `RUNNER` - Specialized environments
 - `WINPROD`, `WINSTAGING`, `WINTEST` - Windows environments
 - `AARCH64PROD`, `AARCH64STAGING` - ARM environments
+- `PROFILEPROD`, `PROFILESTAGING` - dedicated benchmark execution workers (c8i, one thread per core)
 
 Each environment has properties like `keep_builds`, `is_windows`, `is_prod`, etc.
 
@@ -675,6 +676,10 @@ The `ce_install` command supports a filter system to narrow down installables. F
 ## Nightly Pruning
 
 `ce_install prune-nightlies` culls old dated nightly tarballs from S3, keeping the newest few builds of each family. Which families may be culled comes from the YAML (`type: nightly` installables), not from a name pattern; families nothing claims are reported and never deleted. Dry run unless `--delete` is passed. It runs daily from `crontab.admin`. See `docs/nightly_pruning.md`.
+
+## Quick Bench Import
+
+`ce quickbench import DUMP` streams the Quick Bench dump (a single-block `.tar.xz`, so read once front to back) into per-id `<sha1>.json.gz` and `<sha1>.perf.gz` objects plus a `manifest.json`, by default under `s3://storage.godbolt.org/bench/qb/`. `--dry-run` writes nothing; `--dest DIR` writes locally. Resumable through a progress file. `ce quickbench fix-perf` drops the header-only perf objects the first import stored (dry run unless `--apply`). Writing to S3 needs Matt's go-ahead. See `docs/quickbench_import.md`.
 
 ## Library Configuration
 

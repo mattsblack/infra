@@ -4,6 +4,7 @@ import ast
 import io
 import os
 import re
+import subprocess
 from logging import Logger
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -20,10 +21,13 @@ from lib.library_builder import (
     build_timeout,
     fetch_all_annotations,
     fetch_failed_builds,
+    host_multiarch,
     is_clang_variant,
     is_nvhpc_compiler,
     match_conan_settings,
     match_failed_build,
+    multiarch_env,
+    x86_32_arch_flag,
 )
 from lib.library_platform import LibraryPlatform
 
@@ -490,7 +494,73 @@ def test_writebuildscript_gcc_defines_c_compiler(tmp_path, requests_mock):
     assert 'export CXX="/opt/compiler-explorer/gcc-15.1.0/bin/g++"' in script
 
 
-def _write_windows_buildscript(tmp_path, requests_mock, *, lib_type, source_files):
+def test_multiarch_env_for_needs_multi_compiler():
+    assert multiarch_env({"needsMulti": "true"}, "x86_64-linux-gnu") == {
+        "LIBRARY_PATH": "/usr/lib/x86_64-linux-gnu",
+        "C_INCLUDE_PATH": "/usr/include/x86_64-linux-gnu",
+        "CPLUS_INCLUDE_PATH": "/usr/include/x86_64-linux-gnu",
+    }
+
+
+def test_multiarch_env_empty_without_needs_multi():
+    assert multiarch_env({}, "x86_64-linux-gnu") == {}
+    assert multiarch_env({"needsMulti": "false"}, "x86_64-linux-gnu") == {}
+
+
+def test_multiarch_env_empty_without_host_multiarch():
+    assert multiarch_env({"needsMulti": "true"}, "") == {}
+
+
+@mock.patch("lib.library_builder.subprocess.check_output", return_value="x86_64-linux-gnu\n")
+def test_host_multiarch_strips_gcc_output(_mock_check_output):
+    host_multiarch.cache_clear()
+    try:
+        assert host_multiarch() == "x86_64-linux-gnu"
+    finally:
+        host_multiarch.cache_clear()
+
+
+@pytest.mark.parametrize("error", [OSError("no gcc"), subprocess.CalledProcessError(1, ["gcc"])])
+def test_host_multiarch_empty_when_gcc_unusable(error):
+    host_multiarch.cache_clear()
+    try:
+        with mock.patch("lib.library_builder.subprocess.check_output", side_effect=error):
+            assert not host_multiarch()
+    finally:
+        host_multiarch.cache_clear()
+
+
+@mock.patch("lib.library_builder.host_multiarch", return_value="x86_64-linux-gnu")
+def test_writebuildscript_needs_multi_sets_multiarch_paths(_mock_multiarch, tmp_path, requests_mock):
+    _, script = _write_buildscript_for(
+        tmp_path,
+        requests_mock,
+        compiler="g72",
+        exe="/opt/compiler-explorer/gcc-7.2.0/bin/g++",
+        compiler_type="",
+        toolchain="/opt/compiler-explorer/gcc-7.2.0",
+        compiler_props={"needsMulti": "true"},
+    )
+    assert 'export LIBRARY_PATH="/usr/lib/x86_64-linux-gnu"' in script
+    assert 'export C_INCLUDE_PATH="/usr/include/x86_64-linux-gnu"' in script
+    assert 'export CPLUS_INCLUDE_PATH="/usr/include/x86_64-linux-gnu"' in script
+
+
+@mock.patch("lib.library_builder.host_multiarch", return_value="x86_64-linux-gnu")
+def test_writebuildscript_without_needs_multi_leaves_paths_alone(_mock_multiarch, tmp_path, requests_mock):
+    _, script = _write_buildscript_for(
+        tmp_path,
+        requests_mock,
+        compiler="g151",
+        exe="/opt/compiler-explorer/gcc-15.1.0/bin/g++",
+        compiler_type="",
+        toolchain="/opt/compiler-explorer/gcc-15.1.0",
+    )
+    assert "export LIBRARY_PATH=" not in script
+    assert "INCLUDE_PATH" not in script
+
+
+def _write_windows_buildscript(tmp_path, requests_mock, *, lib_type, source_files, extra_cmake_arg=()):
     source = tmp_path / "src"
     for name in source_files:
         (source / name).parent.mkdir(parents=True, exist_ok=True)
@@ -501,6 +571,7 @@ def _write_windows_buildscript(tmp_path, requests_mock, *, lib_type, source_file
     build_config = create_test_build_config()
     build_config.lib_type = lib_type
     build_config.staticliblink = [] if lib_type == "headeronly" else ["testlib"]
+    build_config.extra_cmake_arg = list(extra_cmake_arg)
     builder = LibraryBuilder(
         mock.Mock(spec_set=Logger),
         "cpp",
@@ -556,6 +627,20 @@ def test_windows_compiled_library_cmake_steps_unchanged(tmp_path, requests_mock)
     assert "Copy-Item" not in script
     assert "Get-Content -Tail 200 cecmakelog.txt; exit 1 }" in script
     assert "Get-Content -Tail 200 ceinstall_0.txt; exit 1 }" in script
+
+
+def test_windows_cmake_args_are_quoted_for_powershell(tmp_path, requests_mock):
+    """Unquoted, PowerShell would pass -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to CMake as "...=3" and ".5"."""
+    _, script = _write_windows_buildscript(
+        tmp_path,
+        requests_mock,
+        lib_type="static",
+        source_files=["CMakeLists.txt"],
+        extra_cmake_arg=["-DCMAKE_POLICY_VERSION_MINIMUM=3.5", "-DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF"],
+    )
+    assert '"-DCMAKE_POLICY_VERSION_MINIMUM=3.5"' in script
+    assert '"-DBUILD_SHARED_LIBS=OFF" "-DBUILD_TESTING=OFF"' in script
+    assert " -DCMAKE_POLICY_VERSION_MINIMUM" not in script
 
 
 def test_writebuildscript_nvhpc_omits_external_toolchain(tmp_path, requests_mock):
@@ -706,7 +791,7 @@ def test_writebuildscript_release_uses_cmake_release_plus_g(tmp_path, requests_m
     assert builder.current_buildparameters_obj["buildtype"] == "Release"
 
 
-def test_writebuildscript_msvc_release_keeps_the_per_config_flags(tmp_path, requests_mock):
+def test_writebuildscript_msvc_release_keeps_cmakes_release_flags(tmp_path, requests_mock):
     _, script = _write_buildscript_for(
         tmp_path,
         requests_mock,
@@ -719,8 +804,10 @@ def test_writebuildscript_msvc_release_keeps_the_per_config_flags(tmp_path, requ
         compiler_props={"libPath": "C:/msvc/lib/x64", "includePath": "C:/msvc/include"},
     )
     assert "-DCMAKE_BUILD_TYPE=Release" in script
-    assert "-DCMAKE_CXX_FLAGS_RELEASE=" in script
-    assert "-DCMAKE_C_FLAGS_RELEASE=" in script
+    assert "CMAKE_CXX_FLAGS_RELEASE" not in script
+    assert "CMAKE_C_FLAGS_RELEASE" not in script
+    cxx_flags = re.search(r'"-DCMAKE_CXX_FLAGS_INIT=([^"]*)"', script).group(1)
+    assert "-g" not in cxx_flags
 
 
 def test_writebuildscript_release_make_library_gets_release_flags(tmp_path, requests_mock):
@@ -1550,3 +1637,21 @@ def test_is_already_uploaded_returns_false_when_hash_missing_from_bulk(requests_
     requests_mock.get(SEARCH_URL, json={"hash1": {"settings": _matched_settings_dict()}})
     requests_mock.get(_ANNOTATIONS_BULK_URL, json=[])
     assert builder.is_already_uploaded("/tmp/buildfolder") is False
+
+
+@pytest.mark.parametrize("compiler_type", [None, "", "gcc", "win32-mingw-gcc"])
+def test_x86_32_arch_flag_gcc_has_inline_atomics(compiler_type):
+    """i386 has no inline atomics, which leaves undefined __atomic_* references in the static library."""
+    flag = x86_32_arch_flag(compiler_type)
+    assert "-m32" in flag
+    assert "-march=i386" not in flag
+    assert "-march=i586" in flag
+
+
+@pytest.mark.parametrize("compiler_type", ["clang", "win32-mingw-clang"])
+def test_x86_32_arch_flag_clang_uses_its_default_arch(compiler_type):
+    assert x86_32_arch_flag(compiler_type) == "-m32"
+
+
+def test_x86_32_arch_flag_other_compilers_get_no_flag():
+    assert not x86_32_arch_flag("nvcc")

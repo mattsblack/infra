@@ -8,7 +8,8 @@ Wait until CI has generated the artifact, then find the id for your target commi
 
 ## Ensure your build has been successfully uploaded by CI
 
-Login to the admin node with `ce admin login`, and connect to the tmux session
+Login to the admin node with `ce admin login` (set `CE_ADMIN_SSH_KEY` or pass `-i KEYFILE` to use a key
+that isn't in your SSH agent), and connect to the tmux session
 with `tmux at` (`Ctrl+B, D` to detach later instead of closing the connection).
 
 Run `ce --env staging builds list` and make sure your target `gh-xxxx` build is present.
@@ -136,6 +137,23 @@ ce --env aarch64staging blue-green deploy gh-xxxx
 # test, then:
 ce --env aarch64prod blue-green deploy gh-xxxx
 ```
+
+### Profile (benchmarks)
+
+The profile environments run benchmarks for prod, beta and staging. They don't need a deploy
+with every release, only when a change affects how executions run (the worker, nsjail, the
+execution properties). Deploying prod does not deploy profileprod, so when it does need one, deploy
+it by hand **before** prod and beta, and clean up its old colour afterwards:
+
+```bash
+ce --env profileprod blue-green deploy gh-xxxx
+# deploy prod and beta, then:
+ce --env profileprod blue-green cleanup
+```
+
+profileprod must always have a host running: with none, every benchmark times out.
+
+See `profile_execution.md`.
 
 ### GPU
 
