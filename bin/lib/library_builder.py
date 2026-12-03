@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import functools
 import glob
 import itertools
 import json
@@ -85,8 +86,50 @@ _compiler_support_output: dict[str, Any] = defaultdict(lambda: [])
 GITCOMMITHASH_RE = re.compile(r"^(\w*)\s.*")
 
 
+def x86_32_arch_flag(compiler_type: str | None) -> str:
+    """Flags selecting a 32-bit x86 target for a library build.
+
+    gcc is pinned to i586 rather than its i386 default: i386 has no inline atomics, so every std::atomic access
+    becomes a call to libatomic (__atomic_fetch_add_4 and friends). A static library built that way cannot be
+    linked without an extra -latomic, which users linking against the package do not pass. i586 is the oldest
+    target with inline 4 and 8 byte atomics (cmpxchg8b).
+    """
+    if compiler_type in ("clang", "win32-mingw-clang"):
+        return "-m32"
+    if not compiler_type or compiler_type in ("gcc", "win32-mingw-gcc"):
+        return "-march=i586 -m32"
+    return ""
+
+
 def _quote(string: str) -> str:
     return f'"{string}"'
+
+
+@functools.cache
+def host_multiarch() -> str:
+    """The build host's Debian multiarch tuple (e.g. x86_64-linux-gnu), found the way CE's compilation-env.ts does."""
+    try:
+        return subprocess.check_output(["gcc", "-print-multiarch"], stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def multiarch_env(compiler_props: dict[str, Any], multiarch: str) -> dict[str, str]:
+    """Environment for a compiler marked `needsMulti=true`, matching what CE sets when it compiles with it.
+
+    CE treats a missing needsMulti as true, but the C and C++ properties default it to false, so only the
+    compilers that set it explicitly get this. Other languages' builders don't use this.
+
+    Some gcc builds (the gcc_ld-fix 6.3, 7.1 and 7.2) don't search the multiarch directories, so without this
+    they can't find crt1.o and the system headers, and CMake's compiler check fails.
+    """
+    if compiler_props.get("needsMulti") != "true" or not multiarch:
+        return {}
+    return {
+        "LIBRARY_PATH": f"/usr/lib/{multiarch}",
+        "C_INCLUDE_PATH": f"/usr/include/{multiarch}",
+        "CPLUS_INCLUDE_PATH": f"/usr/include/{multiarch}",
+    }
 
 
 class ConanSearchEntry(TypedDict, total=False):
@@ -867,10 +910,7 @@ class LibraryBuilder:
                     if os.path.exists(f"{toolchain}/lib32"):
                         libparampaths.append(f"{toolchain}/lib32")
 
-                    if compilerType == "clang" or compilerType == "win32-mingw-clang":
-                        archflag = "-m32"
-                    elif not compilerType or compilerType == "gcc" or compilerType == "win32-mingw-gcc":
-                        archflag = "-march=i386 -m32"
+                    archflag = x86_32_arch_flag(compilerType)
 
             rpathflags = ""
             ldflags = ""
@@ -932,6 +972,8 @@ class LibraryBuilder:
             f.write(self.script_env("LDFLAGS", f"{ldflags} {rpathflags}"))
             if self.platform == LibraryPlatform.Linux:
                 f.write(self.script_env("NUMCPUS", "$(nproc)"))
+                for var_name, var_value in multiarch_env(compiler_props, host_multiarch()).items():
+                    f.write(self.script_env(var_name, var_value))
 
             stdverflag = ""
             if stdver:
@@ -985,6 +1027,10 @@ class LibraryBuilder:
                 ]
 
                 if self.platform == LibraryPlatform.Windows:
+                    # PowerShell splits an unquoted argument that starts with "-" at its first ".", so
+                    # -DCMAKE_POLICY_VERSION_MINIMUM=3.5 reaches CMake as "...=3" and ".5". Quote every
+                    # word; an entry may hold several arguments separated by spaces.
+                    expanded_cmake_args = [" ".join(f'"{word}"' for word in arg.split()) for arg in expanded_cmake_args]
                     if compilerexecc:
                         expanded_cmake_args = expanded_cmake_args + ["-D", f'"CMAKE_C_COMPILER={compilerexecc}"']
                     expanded_cmake_args = expanded_cmake_args + ["-D", f'"CMAKE_CXX_COMPILER={compilerexe}"']
@@ -1047,14 +1093,11 @@ class LibraryBuilder:
                 # those, which is how Debug packages used to lose -g. We add -g for every build type
                 # because CE needs the debug info (objdump, separating library from user code) and it
                 # doesn't change code generation.
-                # MSVC still replaces the Release flags, as it always has, until that's been tried on
-                # the Windows builders.
-                if is_msvc:
-                    cmake_flags_suffix = f"_{buildtype.upper()}"
-                    debug_info_flag = ""
-                else:
-                    cmake_flags_suffix = "_INIT"
-                    debug_info_flag = " -g"
+                # MSVC gets the same treatment, so Release keeps CMake's /MD /O2 /Ob2 /DNDEBUG. Replacing
+                # them left Release packages unoptimised and without NDEBUG, so Google Benchmark
+                # warned that it was built as DEBUG. cl has no -g, and /Z7 is not needed here.
+                cmake_flags_suffix = "_INIT"
+                debug_info_flag = "" if is_msvc else " -g"
                 cudaflagsparam = ""
                 if compilerType == "nvcc" and not self.buildconfig.cxx_compiler_wrapper:
                     cudaflagsparam = f'"-DCMAKE_CUDA_FLAGS{cmake_flags_suffix}={cuda_flags}{debug_info_flag}"'
