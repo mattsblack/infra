@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DeleteItemCommand, DynamoDBClient, PutItemCommand, QueryCommand, ScanCommand} from '@aws-sdk/client-dynamodb';
-import {EventsConnections} from './events-connections.js';
+import {EventsConnections, GUID_SENDER_TTL_SECONDS, SUBSCRIPTION_TTL_SECONDS} from './events-connections.js';
 
 // Intercept the module-level DynamoDB client's send() and record every command.
 // `responder` returns the canned response for a given command.
@@ -36,9 +36,8 @@ test('update gives the subscription a ttl so it cannot leak', async t => {
     const before = Math.floor(Date.now() / 1000);
     await EventsConnections.update('conn-ttl', 'guid-ttl');
     const ttl = Number(calls[0].input.Item.ttl.N);
-    // Comfortably past the router's 60s deadline, so it can never expire a subscription still being waited on.
-    assert.ok(ttl >= before + 300, `ttl ${ttl} should be at least 300s ahead of ${before}`);
-    assert.ok(ttl <= Math.floor(Date.now() / 1000) + 300);
+    assert.ok(ttl >= before + SUBSCRIPTION_TTL_SECONDS);
+    assert.ok(ttl <= Math.floor(Date.now() / 1000) + SUBSCRIPTION_TTL_SECONDS);
 });
 
 test('unsubscribe deletes the composite-key item', async t => {
@@ -155,4 +154,27 @@ test('subscribers still waits on the index even when the cache has someone', asy
     assert.equal(result.Count, 1, 'the cached subscriber is still returned');
     assert.equal(result.Items[0].connectionId.S, 'conn-cached');
     assert.equal(attempts, 3, 'and the index was given its chances regardless');
+});
+
+test('subscribers forgets a cached subscription once its row would have expired', async t => {
+    t.mock.timers.enable({apis: ['Date'], now: Date.now()});
+    recordSend(t, cmd => (cmd instanceof QueryCommand ? {Items: [], Count: 0} : {}));
+    await EventsConnections.update('conn-stale', 'guid-stale');
+    t.mock.timers.tick(SUBSCRIPTION_TTL_SECONDS * 1000);
+
+    const result = await EventsConnections.subscribers('guid-stale');
+
+    assert.equal(result.Count, 0);
+});
+
+test('getGuidSender forgets a cached sender once its row would have expired', async t => {
+    t.mock.timers.enable({apis: ['Date'], now: Date.now()});
+    const calls = recordSend(t, cmd => (cmd instanceof QueryCommand ? {Items: []} : {}));
+    await EventsConnections.trackGuidSender('guid-old', 'old-sender');
+    t.mock.timers.tick(GUID_SENDER_TTL_SECONDS * 1000);
+
+    const sender = await EventsConnections.getGuidSender('guid-old');
+
+    assert.equal(sender, null);
+    assert.equal(calls.filter(c => c instanceof QueryCommand).length, 1);
 });

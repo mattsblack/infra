@@ -144,6 +144,8 @@ libraries:
         - '2.40'
         - '2.41'
         - '2.42'
+        - '2.43'
+        - '2.44'
         triple: x86_64-linux-gnu
   c++:
     abseil:
@@ -1316,6 +1318,8 @@ libraries:
       - 5.1.1
       - 5.2.0
       - 5.2.1
+      - 5.3.0
+      - 5.3.1
       type: github
     kumi:
       check_file: README.md
@@ -1876,6 +1880,14 @@ libraries:
         targets:
         - trunk
         type: github
+      ccmath:
+        build_type: none
+        check_file: include/ccmath/ccmath.hpp
+        method: nightlyclone
+        repo: Rinzii/ccmath
+        targets:
+        - latest
+        type: github
       cmcstl2:
         build_type: none
         check_file: README.md
@@ -2407,6 +2419,14 @@ libraries:
         targets:
         - trunk
         type: github
+      plf_hive:
+        build_type: none
+        check_file: plf_hive.h
+        method: nightlyclone
+        repo: mattreecebentley/plf_hive
+        targets:
+        - trunk
+        type: github
       polyfloat:
         build_type: none
         check_file: README.md
@@ -2462,6 +2482,16 @@ libraries:
         repo: Tencent/rapidjson
         targets:
         - trunk
+        type: github
+      rjk_duck:
+        build_type: cmake
+        check_file: include/rjk/duck.hpp
+        lib_type: cmake_built_headeronly
+        method: nightlyclone
+        package_install: true
+        repo: RyanJK5/rjk-duck
+        targets:
+        - master
         type: github
       rl_option:
         build_type: none
@@ -2967,6 +2997,7 @@ libraries:
       - v13.0.0
       - v13.1.0
       - v14.0.0
+      - v14.1.0
       type: github
     raberu:
       check_file: README.md
@@ -3495,6 +3526,8 @@ libraries:
       - 5.1.1
       - 5.2.0
       - 5.2.1
+      - 5.3.0
+      - 5.3.1
       type: github
     matx:
       check_file: README.md

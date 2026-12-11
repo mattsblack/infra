@@ -33,6 +33,7 @@ graph TB
             CompileRule["'/*/api/compiler/*/compile*' - CE Router TGs"]
             CMakeRule["'/*/api/compiler/*/cmake*' - CE Router TGs"]
             BuildRule["'/*/api/compiler/*/build/*' - CE Router TGs"]
+            JobRule["'/*/api/job/*' - CE Router TGs"]
         end
     end
 
@@ -84,7 +85,7 @@ graph TB
         EC2AArch[EC2 Instances<br/>ARM/Graviton]
         ConanNode[Conan Node<br/>Static Instance]
 
-        EC2CERouter[CE Router Instances<br/>Node.js + Nginx<br/>t4g/m7g instances]
+        EC2CERouter[CE Router Instances<br/>Node.js<br/>t4g/m7g instances]
     end
 
     subgraph "Storage & Messaging"
@@ -225,6 +226,7 @@ graph TB
 | 10       | `/api/compiler/*/compile*` | CE Router | All envs | **Smart routing via CE Router** |
 | 11       | `/api/compiler/*/cmake*`   | CE Router | All envs | **Smart routing via CE Router** |
 | 11       | `/api/compiler/*/build/*`  | CE Router | All envs | **Generic build-system endpoint (same rule as cmake)** |
+| 11       | `/api/job/*`  | CE Router | All envs | **Polls for requests answered asynchronously (same rule)** |
 | 12       | `/beta/api/compiler/*/compile*` | CE Router Beta | Beta | **Beta-specific routing** |
 | 13       | `/staging/api/compiler/*/compile*` | CE Router Staging | Staging | **Staging-specific routing** |
 | **General Routing** | | | | |
@@ -266,21 +268,21 @@ is meant to be running.
 
 ### CE Router Architecture (Compilation Endpoints)
 
-The CE Router provides intelligent routing for compilation endpoints (`/api/compiler/*/compile`, `/api/compiler/*/cmake` and `/api/compiler/*/build/*`) across all environments:
+The CE Router provides intelligent routing for compilation endpoints (`/api/compiler/*/compile`, `/api/compiler/*/cmake` and `/api/compiler/*/build/*`) across all environments. It also answers `/api/job/*`: a compile sent with `Prefer: respond-async` that isn't done within its wait gets a 202 and a job, kept in `temp-storage.godbolt.org` under `jobs/<env>/` so any router can answer the polls. CloudFront forwards `Prefer` through the `ce-app` origin request policy, outside the cache key.
 
 #### CE Router Components
 - **CE Router ASGs**: Dedicated Auto Scaling Groups per environment (prod, beta, staging)
 - **Instance Types**: t4g.medium, m7g.medium (ARM-based for efficiency)
-- **Technology Stack**: Node.js application with Nginx reverse proxy
+- **Technology Stack**: Node.js application
 - **Scaling**: CPU-based auto-scaling (1-20 instances for prod, 1-10 for beta/staging)
 
 #### Hybrid Routing Strategy
-1. **Queue-Based Routing** (prod, staging, beta):
+1. **Queue-Based Routing** (prod, staging, beta, winprod, winstaging, wintest, gpu):
    - CE Router → DynamoDB lookup → SQS queue → WebSocket response
    - Uses environment-specific FIFO queues for reliable message delivery
    - Instances consume from queues and respond via WebSocket
 
-2. **Direct URL Forwarding** (winprod, gpu, etc.):
+2. **Direct URL Forwarding** (aarch64prod, profileprod, etc.):
    - CE Router → DynamoDB lookup → Direct HTTP forward to environment URL
    - No queues/WebSocket needed for specialized environments
 

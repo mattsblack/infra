@@ -12,7 +12,7 @@ Derived from reading, at the time of writing:
 
 - `compiler-explorer` — `lib/compilation/sqs-compilation-queue.ts`, `lib/execution/events-websocket.ts`, `lib/base-compiler.ts`, `lib/handlers/compile.ts`
 - `ce-router` (branch `build-system-routes`) — `src/compiler-explorer-router.ts`, `src/services/{result-waiter,routing,websocket-manager,http-forwarder}.ts`, `src/utils/index.ts`
-- `infra` — `events-lambda/events-{sendmessage,connections}.js`, `terraform/{cloudfront,alb,apigateway_events_api,ce-router}.tf`, `terraform/modules/{blue_green,ce_router}/main.tf`, `nginx/ce-router.conf`, `init/start.sh`, `bin/lib/{blue_green_deploy,deployment_utils}.py`
+- `infra` — `events-lambda/events-{sendmessage,connections}.js`, `terraform/{cloudfront,alb,apigateway_events_api,ce-router}.tf`, `terraform/modules/{blue_green,ce_router}/main.tf`, `init/start.sh`, `bin/lib/{blue_green_deploy,deployment_utils}.py`
 
 Findings are marked by confidence:
 
@@ -28,9 +28,8 @@ Findings are marked by confidence:
 flowchart TD
     U[Browser / API client] -->|POST .../compile| CF[CloudFront<br/>origin_read_timeout 60s]
     CF -->|default_cache_behavior<br/>POST not cached| ALB[ALB :443<br/>idle_timeout 60s]
-    ALB -->|listener rule<br/>path-pattern match| NG[nginx on router<br/>proxy_read_timeout 60s<br/>client_max_body_size 10m]
+    ALB -->|listener rule<br/>path-pattern match| R[ce-router :80<br/>timeoutSeconds 60<br/>body limit 16MB]
     ALB -.->|rule disabled<br/>killswitch| INST[Env instance TG<br/>legacy direct path]
-    NG --> R[ce-router :10240<br/>timeoutSeconds 60]
 
     R -->|1. generate guid| R
     R -->|2. subscribe: guid| WS[(API Gateway WS<br/>events.compiler-explorer.com)]
@@ -67,30 +66,29 @@ Two things about this picture matter more than the rest:
 
 ## 2. The timeout stack
 
-Four independent layers, all currently set to exactly 60 seconds:
+Three independent layers, all currently set to exactly 60 seconds:
 
 | Layer | Setting | Source |
 |---|---|---|
 | CloudFront | `origin_read_timeout = 60` | `terraform/cloudfront.tf:62` (and `:193`, `:322`) |
 | ALB | `idle_timeout = 60` | `terraform/alb.tf:2`, `:20` |
-| nginx | `proxy_read_timeout 60s` | `nginx/ce-router.conf` |
 | ce-router (queue path) | `timeoutSeconds = 60` | `src/compiler-explorer-router.ts:32` |
 | ce-router (URL path) | axios `timeout: 60000` | `src/services/http-forwarder.ts` |
 
 ```mermaid
 flowchart LR
     subgraph now["Now — all 60s, order undefined"]
-    A1[CloudFront 60] --- A2[ALB 60] --- A3[nginx 60] --- A4[router 60]
+    A1[CloudFront 60] --- A2[ALB 60] --- A4[router 60]
     end
     subgraph want["Wanted — innermost fires first"]
-    B1[CloudFront 75] --- B2[ALB 70] --- B3[nginx 65] --- B4[router 55]
+    B1[CloudFront 75] --- B2[ALB 70] --- B4[router 55]
     end
 ```
 
 A compile that runs near 60s produces a **race with no defined winner**. The router
 wants to answer `408 Compilation timeout` with a JSON body; whichever outer layer fires
 first instead returns its own `504` with an HTML body. The same underlying event is
-reported to the user in at least four different ways depending on scheduling jitter.
+reported to the user in at least three different ways depending on scheduling jitter.
 **[read]**
 
 Fix is ordering, not magnitude: each layer strictly longer than the one inside it, so
@@ -132,12 +130,11 @@ flowchart TD
     B -->|no / killswitch disabled| C[Default action<br/>env instance target group]
     B -->|yes| D{Healthy router targets?}
     D -->|zero| Z1[ALB 503]
-    D -->|>=1| E[nginx on router]
-    E --> F{Body size}
-    F -->|>10MB| Z2[413 from nginx]
-    F -->|<=10MB| G{ce-router process up?}
-    G -->|no| Z3[502 from nginx]
-    G -->|yes| H[router handler]
+    D -->|>=1| G{ce-router process up?}
+    G -->|no| Z3[502 from ALB]
+    G -->|yes| F{Body size}
+    F -->|>16MB| Z2[413 from router]
+    F -->|<=16MB| H[router handler]
 ```
 
 | ID | Branch | Notes |
@@ -145,8 +142,8 @@ flowchart TD
 | S2.1 | Rule matches | Patterns are `/{env}/api/compiler/*/compile`, `*/cmake`, `*/build/*` (`bin/lib/cli/ce_router.py`, `compilation_path_patterns`). Path-only — **method is not matched**, so a `GET` on those paths reaches the router and gets an Express 404. **[read]** |
 | S2.2 | Killswitch off | `ce ce-router disable -e <env>` rewrites the rule to `/killswitch-disabled-<env>-*`, which never matches. Fallback is immediate. **[read]** |
 | S2.3 | No healthy targets | beta and staging routers run `desired_capacity = 1` (`terraform/ce-router.tf`), so one unhealthy instance is a total compile outage for that env. **[read]** |
-| S2.4 | Body limit mismatch | nginx `client_max_body_size 10m` vs. Express `limit: '16mb'`. Requests between 10MB and 16MB are rejected by nginx before the router sees them. **[read]** |
-| S2.5 | Upstream keepalive | nginx sets `Connection: 'upgrade'` unconditionally, including for ordinary POSTs where `$http_upgrade` is empty. This is the classic misconfiguration that breaks upstream keepalive and produces sporadic 502s. Wants a `map $http_upgrade $connection_upgrade`. **[infer]** |
+| S2.4 | Body limit | Express `limit: '16mb'`. There used to be an nginx in front with a 10MB limit; it was removed in infra#2736. **[read]** |
+| S2.5 | Keep-alive | The ALB reuses idle connections for up to its 60s idle timeout, so the router keeps them open for 65s (`KEEP_ALIVE_TIMEOUT_SECONDS`). If the router's timeout were the shorter, the ALB could send a request down a connection the router had just closed, and the client would get a sporadic 502. **[read]** |
 
 ### S3 — Router: parse, guid, subscribe
 
@@ -240,8 +237,8 @@ flowchart TD
 | ID | Branch | Notes |
 |---|---|---|
 | S6.1 | **Ack gate on pickup** | `isReadyForNewMessages()` (`events-websocket.ts:114`) requires `pendingAcks.size === 0`. Both worker threads share **one** `PersistentEventsSender`, so a single unacked result idles the whole instance. **[read]** |
-| S6.2 | **Delete-before-compile** | The `finally` deletes the message as soon as it is parsed. Any failure after that point — S3 fetch, parse, compiler crash, process death — loses the request outright. No redelivery. The user waits the full 60s. **[read]** |
-| S6.3 | Retention vs. timeout | Queue retention is 60s (`modules/blue_green/main.tf`), matching the router's deadline, so a message that can no longer be answered is dropped rather than compiled for nobody. A message picked up just under the deadline still produces a late result. See §5.2. **[read]** |
+| S6.2 | **Delete-before-compile** | The `finally` deletes the message as soon as it is parsed. Any failure after that point — S3 fetch, parse, compiler crash, process death — loses the request outright. No redelivery. The user waits out their full wait (60s for a synchronous request). **[read]** |
+| S6.3 | Retention vs. timeout | Queue retention is 360s (`modules/blue_green/main.tf`), the router's asynchronous wait. Each message carries its router's wait (`resultWaitMs`), and workers drop one whose deadline has passed, so a synchronous request is not compiled for nobody. A message picked up just before its deadline can still finish late; that result is not sent. See §5.2. **[read]** |
 
 ### S7 — Compile
 
@@ -420,14 +417,14 @@ flowchart TD
 | F-30 | Router restarted | in-flight requests fail | orphaned results → stalls | yes | router restart in Papertrail |
 | F-31 | Blue/green switch, cache clear OK | normal | normal | n/a | deploy: `Router cache cleared successfully` |
 | F-32 | Blue/green switch, cache clear **failed** | as F-07 | idle | **no** — the deploy now says so loudly and names the by-hand command (§5.1) | deploy: `❌ ROUTER CACHE NOT CLEARED` |
-| F-33 | Body 10–16MB | `413` from nginx | unaffected | n/a | nginx error log |
+| F-33 | Body over 16MB | `413` from the router | unaffected | n/a | ALB access log |
 | F-34 | Response >1MB | usually fine | normal | n/a | router: `exceeds 1MB - may cause ALB issues` |
 | F-35 | Compile near 60s | `408`, `504`, or an HTML error page — undefined which | normal | n/a | mismatch between router and ALB status codes |
 | F-36 | No healthy routers | ALB `503` → CloudFront HTML page | unaffected | yes, via ASG | target group healthy count = 0 |
 | F-37 | `GET` on a router path | Express `404` | unaffected | n/a | router access log |
 | F-38 | URL-routed target down | `502 Failed to forward` | n/a (no queue involved) | depends on target | router: `URL forwarding error` |
 | F-38b | **URL-routed, caller's JSON not byte-identical to `JSON.stringify`** | hangs 60s → HTML `504` | n/a | **no** — deterministic per client | no router log line at all; the forward starts and never completes (S4.1) |
-| F-40 | nginx keepalive breakage | sporadic `502` | unaffected | per-request | nginx error log, no matching router log |
+| F-40 | Keep-alive race with the ALB (S2.5) | sporadic `502` | unaffected | per-request | ALB `HTTPCode_ELB_502_Count`, no matching router log |
 
 ---
 
@@ -483,13 +480,13 @@ retries, and burns its full budget — about 12s — during which `isReadyForNew
 is false. Both worker threads share one `PersistentEventsSender`, so that idles the whole
 instance, not one thread. Each orphan therefore costs a wasted compile *plus* a stall.
 
-Queue retention is 60s, matching the router's own deadline, so a message that can no
-longer be answered is dropped by SQS rather than compiled for nobody. That bounds the
-window to compile time rather than the 240s it used to be — it does not close it, since a
-message picked up just under the deadline still produces a late result, and 60s is the
-SQS minimum.
+Each message carries its router's wait (`resultWaitMs`), and a worker drops one whose
+deadline has passed rather than compile it for nobody. Queue retention (360s) only has to
+cover the longest wait, an asynchronous request's. A message picked up just before its
+deadline can still finish late, but a worker no longer sends or retries a result past its
+deadline.
 
-It does nothing until the queue is deeper than 60s. Once it is, the trigger is global
+With 60s retention it did nothing until the queue was deeper than 60s. Once it was, the trigger is global
 rather than per-instance, so workers stall together and recovery takes longer than the
 backlog alone would predict. Prod's floor of two instances softens it; beta and staging
 sit at one (`bin/lib/env.py` returns `min_instances` 0 for everything but prod), so they
@@ -614,8 +611,8 @@ multi-minute failure window after any step change.
 
 Two details make it worse than the numbers suggest:
 
-- **The backlog signal saturates.** Compilation queue retention is 60s, so messages older
-  than that are dropped. The observed backlog plateaued at 199 and could not grow further
+- **The backlog signal saturates.** Compilation queue retention was 60s at the time, so
+  messages older than that were dropped. The observed backlog plateaued at 199 and could not grow further
   however much demand arrived, which means queue depth understates a large spike.
 - **A colour at zero instances cannot scale itself up.** The policy expression is
   `IF(m3 > 0 OR m2 > 0, IF(m2 > 0, (m1 + 1) / m2, m1 + 1), 0)`, where `m3` is
@@ -636,7 +633,7 @@ Start here during an incident.
 
 **User sees `408`** → F-04b (subscribe lost to throttling — check `ThrottledRequests` on `events-connections` first, see §5.3) · F-07/F-08/F-32 (wrong queue — check queue depth by colour first) · F-11/F-12 (message lost at pickup) · F-25/F-26 (backlog) · F-27 (half-open worker socket) · F-29 (worker died mid-compile)
 
-**User sees `502`/`504`/HTML error page** → F-35 (timeout race, §2) · F-36 (no healthy routers) · F-40 (nginx keepalive)
+**User sees `502`/`504`/HTML error page** → F-35 (timeout race, §2) · F-36 (no healthy routers) · F-40 (keep-alive race)
 
 **Anything under `/api/noscript/…`** → not the router. The no-JS UI has its own endpoint, outside the ALB rules; rule it out before investigating.
 
@@ -658,7 +655,7 @@ Start here during an incident.
 
 | Fix | Where | Removes |
 |---|---|---|
-| Stagger the four timeouts | `cloudfront.tf`, `alb.tf`, `nginx/ce-router.conf`, router | F-35 |
+| Stagger the three timeouts | `cloudfront.tf`, `alb.tf`, router | F-35 |
 | Ack outside the `if (subscription)` | `ce-router/src/services/result-waiter.ts:31` | F-24 (the delivered-but-unmatched window only) |
 | Move `events-connections` to `PAY_PER_REQUEST` | `terraform/dynamodb.tf:135` | F-04b, §5.3 — the only provisioned table in the stack |
 | Nack on zero subscribers | `events-lambda/events-sendmessage.js`, `relay_request` | F-25 retry waste |

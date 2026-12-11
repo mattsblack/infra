@@ -201,12 +201,13 @@ def _find_or_create_ce_router_rules(alb_client, listener_arn: str, target_groups
 
 
 def compilation_path_patterns(env: str) -> list[str]:
-    """Path patterns for the compilation endpoints CE Router overrides."""
+    """Path patterns for the compilation endpoints CE Router overrides, and its job polls."""
     prefix = "" if env == "prod" else f"/{env}"
     return [
         f"{prefix}/api/compiler/*/compile",
         f"{prefix}/api/compiler/*/cmake",
         f"{prefix}/api/compiler/*/build/*",
+        f"{prefix}/api/job/*",
     ]
 
 
@@ -510,7 +511,7 @@ def exec_all(cfg: Config, remote_cmd: Sequence[str]):
     Examples:
         ce ce-router exec_all uptime
         ce ce-router exec_all sudo systemctl status ce-router
-        ce ce-router exec_all curl -f http://localhost:10240/healthcheck
+        ce ce-router exec_all curl -f http://localhost/healthcheck
     """
     instances = _get_ce_router_instances(cfg)
 

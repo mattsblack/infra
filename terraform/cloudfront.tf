@@ -47,6 +47,26 @@ resource "aws_cloudfront_cache_policy" "ce-app" {
   }
 }
 
+# What reaches the ALB on top of the cache key's own headers. Prefer (RFC 7240) asks for an asynchronous answer to a
+# compile; it changes how the request is answered, not what's in the response, so it stays out of the cache key.
+resource "aws_cloudfront_origin_request_policy" "ce-app" {
+  name    = "CompilerExplorerAppOriginRequestPolicy"
+  comment = "Default CE app behavior: forward Prefer to the origin"
+
+  cookies_config {
+    cookie_behavior = "none"
+  }
+  headers_config {
+    header_behavior = "whitelist"
+    headers {
+      items = ["Prefer"]
+    }
+  }
+  query_strings_config {
+    query_string_behavior = "none"
+  }
+}
+
 resource "aws_cloudfront_distribution" "ce-godbolt-org" {
   comment = "CE on godbolt.org"
   origin {
@@ -161,10 +181,11 @@ resource "aws_cloudfront_distribution" "ce-godbolt-org" {
       "HEAD",
       "GET"
     ]
-    cache_policy_id        = aws_cloudfront_cache_policy.ce-app.id
-    target_origin_id       = "ALB-compiler-explorer"
-    viewer_protocol_policy = "redirect-to-https"
-    compress               = true
+    cache_policy_id          = aws_cloudfront_cache_policy.ce-app.id
+    origin_request_policy_id = aws_cloudfront_origin_request_policy.ce-app.id
+    target_origin_id         = "ALB-compiler-explorer"
+    viewer_protocol_policy   = "redirect-to-https"
+    compress                 = true
   }
 
   custom_error_response {
@@ -292,10 +313,11 @@ resource "aws_cloudfront_distribution" "compiler-explorer-com" {
       "HEAD",
       "GET"
     ]
-    cache_policy_id        = aws_cloudfront_cache_policy.ce-app.id
-    target_origin_id       = "ALB-compiler-explorer"
-    viewer_protocol_policy = "redirect-to-https"
-    compress               = true
+    cache_policy_id          = aws_cloudfront_cache_policy.ce-app.id
+    origin_request_policy_id = aws_cloudfront_origin_request_policy.ce-app.id
+    target_origin_id         = "ALB-compiler-explorer"
+    viewer_protocol_policy   = "redirect-to-https"
+    compress                 = true
   }
 
   custom_error_response {
@@ -421,10 +443,11 @@ resource "aws_cloudfront_distribution" "godbo-lt" {
       "HEAD",
       "GET"
     ]
-    cache_policy_id        = aws_cloudfront_cache_policy.ce-app.id
-    target_origin_id       = "ALB-compiler-explorer"
-    viewer_protocol_policy = "redirect-to-https"
-    compress               = true
+    cache_policy_id          = aws_cloudfront_cache_policy.ce-app.id
+    origin_request_policy_id = aws_cloudfront_origin_request_policy.ce-app.id
+    target_origin_id         = "ALB-compiler-explorer"
+    viewer_protocol_policy   = "redirect-to-https"
+    compress                 = true
   }
 
   custom_error_response {
@@ -683,7 +706,9 @@ resource "aws_wafv2_web_acl" "compiler-explorer" {
     }
   }
 
-  # Burst limit for unrecognised non-browser clients, keyed by TLS fingerprint rather than IP.
+  # Burst limit for unrecognised non-browser clients, keyed by TLS fingerprint rather than IP. Polls of asynchronous
+  # jobs don't count: we tell clients to poll every second, so a few jobs at once would otherwise use up the limit, and
+  # a poll is only an S3 read (compiler-explorer/ce-router#31).
   rule {
     name     = "rate-limit-non-browser"
     priority = 11
@@ -727,6 +752,22 @@ resource "aws_wafv2_web_acl" "compiler-explorer" {
                 }
               }
             }
+            statement {
+              not_statement {
+                statement {
+                  regex_match_statement {
+                    regex_string = "^(/beta|/staging)?/api/job/[0-9a-f-]+$"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -756,7 +797,9 @@ resource "aws_wafv2_ip_set" "banned-ipv4" {
   description        = "Banned ipv4"
   scope              = "CLOUDFRONT"
   ip_address_version = "IPV4"
-  addresses          = []
+  addresses = [
+    "104.32.46.240/28" // Anomalous behaviour; flood of long-running executions on 2026/12/05
+  ]
 }
 
 resource "aws_wafv2_ip_set" "banned-ipv6" {

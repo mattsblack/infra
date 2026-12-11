@@ -340,27 +340,26 @@ controls for the CE Router system:
   - Example: `ce --env prod ce-router refresh`
   - Example: `ce --env prod ce-router refresh --min-healthy-percent 90`
 
-- **`ce ce-router disable ENVIRONMENT`** - Disable CE Router ALB routing for an environment
+- **`ce ce-router disable -e ENVIRONMENT`** - Disable CE Router ALB routing for an environment
   - Immediately stops routing compilation requests through CE Router
   - Falls back to legacy instance-based routing within seconds
   - Environments: beta, staging, prod
   - Use `--skip-confirmation` to skip confirmation prompt
-  - Example: `ce ce-router disable beta`
+  - Example: `ce ce-router disable -e beta`
 
-- **`ce ce-router enable ENVIRONMENT`** - Re-enable CE Router ALB routing for an environment
+- **`ce ce-router enable -e ENVIRONMENT`** - Re-enable CE Router ALB routing for an environment
   - Restores routing of compilation requests through CE Router
   - Takes effect immediately after ALB rule modification
   - Use `--skip-confirmation` to skip confirmation prompt
-  - Example: `ce ce-router enable beta`
+  - Example: `ce ce-router enable -e beta`
 
-- **`ce ce-router status [ENVIRONMENT]`** - Show current status of CE Router ALB routing
+- **`ce ce-router status`** - Show current status of CE Router ALB routing for every environment
   - Shows actual ALB listener rule state (not Terraform configuration)
   - Status indicators:
     - 🟢 ENABLED: CE Router routing active
     - 🚨 KILLSWITCH ACTIVE: Using instance routing
     - 🔴 NOT_FOUND: No ALB rule exists
-  - Without environment argument, shows status for all environments
-  - Example: `ce ce-router status` or `ce ce-router status prod`
+  - Example: `ce ce-router status`
 
 ### Version Management
 
@@ -388,13 +387,13 @@ This performs a rolling update, launching new instances with the latest CE Route
 **Emergency Response**: Use killswitch when Lambda compilation system is experiencing issues:
 ```bash
 # Disable CE Router routing for production
-ce ce-router disable prod
+ce ce-router disable -e prod
 
 # Check status across all environments
 ce ce-router status
 
 # Re-enable when issues are resolved
-ce ce-router enable prod
+ce ce-router enable -e prod
 ```
 
 ### Technical Details
@@ -418,7 +417,6 @@ The `ce compiler-routing` command group provides functionality to manage compile
 
 - **`ce compiler-routing status`** - Show current compiler routing table statistics
   - Displays total compilers, environments, routing types, and queue distribution
-  - Example output shows prod (queue routing) vs winprod (URL routing)
 
 - **`ce compiler-routing lookup COMPILER_ID`** - Look up routing assignment for a specific compiler
   - Shows environment, routing type (queue/url), and target (queue name or URL)
@@ -446,8 +444,8 @@ The `ce compiler-routing` command group provides functionality to manage compile
 
 ### Routing Strategies by Environment
 
-- **Queue Environments**: prod, staging, beta → Route to SQS queues
-- **URL Environments**: winprod, winstaging, wintest, gpu, aarch64prod, aarch64staging, profileprod, profilestaging, runner → Forward directly to environment URLs
+- **Queue Environments**: prod, staging, beta, winprod, winstaging, wintest, gpu → Route to SQS queues. A row for a remote compiler names its environment in `queueEnvironment`, and the router uses that environment's active colour
+- **URL Environments**: aarch64prod, aarch64staging, profileprod, profilestaging, runner → Forward directly to environment URLs
 
 ## Go Standard Library Management
 
@@ -676,10 +674,6 @@ The `ce_install` command supports a filter system to narrow down installables. F
 ## Nightly Pruning
 
 `ce_install prune-nightlies` culls old dated nightly tarballs from S3, keeping the newest few builds of each family. Which families may be culled comes from the YAML (`type: nightly` installables), not from a name pattern; families nothing claims are reported and never deleted. Dry run unless `--delete` is passed. It runs daily from `crontab.admin`. See `docs/nightly_pruning.md`.
-
-## Quick Bench Import
-
-`ce quickbench import DUMP` streams the Quick Bench dump (a single-block `.tar.xz`, so read once front to back) into per-id `<sha1>.json.gz` and `<sha1>.perf.gz` objects plus a `manifest.json`, by default under `s3://storage.godbolt.org/bench/qb/`. `--dry-run` writes nothing; `--dest DIR` writes locally. Resumable through a progress file. `ce quickbench fix-perf` drops the header-only perf objects the first import stored (dry run unless `--apply`). Writing to S3 needs Matt's go-ahead. See `docs/quickbench_import.md`.
 
 ## Library Configuration
 
