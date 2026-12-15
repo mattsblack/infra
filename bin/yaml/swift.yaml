@@ -77,6 +77,30 @@ compilers:
           - '6.4.1'
           - '6.4.2'
           - '6.4.3'
+      # Needed by the aarch64 nightly/dev-snapshot compilers, which run the nightly swiftc below with this SDK.
+      # Looks up the snapshot from the toolchain's latest-build.yml rather than the static SDK's own, so the
+      # SDK installed alongside swift-nightly / swift-dev-snapshot is always built from the same snapshot:
+      # a mismatched SDK fails to import its Swift modules.
+      nightly:
+        if: nightly
+        type: restQueryTarballs
+        install_always: true
+        dir: swift-nightly-static-sdk
+        toolchain: development
+        sdk_version: '0.1.0'
+        url: https://download.swift.org/{{toolchain}}/ubuntu2204/latest-build.yml
+        query: |
+          'https://download.swift.org/{{toolchain}}/static-sdk' \
+          + '/' + document['dir'] \
+          + '/' + document['dir'] + '_static-linux-{{sdk_version}}.artifactbundle.tar.gz'
+        targets:
+          - nightly
+        dev-snapshot:
+          dir: swift-dev-snapshot-static-sdk
+          toolchain: swift-{{name}}-branch
+          targets:
+            - '6.5.x'
+    # Linux-only nightly toolchain for both x86_64 and aarch64; aarch64 targets come from the static SDK nightly above.
     nightly:
       if: nightly
       type: restQueryTarballs
@@ -93,4 +117,4 @@ compilers:
         dir: swift-dev-snapshot
         toolchain: swift-{{name}}-branch
         targets:
-          - '6.4.x'
+          - '6.5.x'
