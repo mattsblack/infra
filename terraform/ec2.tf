@@ -1,7 +1,7 @@
 locals {
   runner_image_id     = local.staging_image_id
   gpu_runner_image_id = local.gpu_image_id
-  conan_image_id      = "ami-0c7129c233b1564dd"
+  conan_image_id      = "ami-0fcc6e02b60c988a2"
   smbserver_image_id  = "ami-01e7c7963a9c4755d"
   admin_subnet        = module.ce_network.subnet["1a"].id
 
@@ -9,7 +9,9 @@ locals {
 }
 
 resource "aws_instance" "AdminNode" {
-  ami                         = "ami-0e76b49ef537405f1"
+  # The image to use the next time the admin node is deliberately replaced. A change here must not replace
+  # the running node (it holds the fleet's ssh key and the Actions runner registration), hence ignore_changes.
+  ami                         = "ami-035aacbabafeef70f"
   iam_instance_profile        = aws_iam_instance_profile.CompilerExplorerAdminNode.name
   ebs_optimized               = false
   instance_type               = "m6a.large"
@@ -41,17 +43,21 @@ resource "aws_instance" "AdminNode" {
     http_put_response_hop_limit = 1
     instance_metadata_tags      = "enabled"
   }
+
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 resource "aws_instance" "ConanNode" {
   ami                         = local.conan_image_id
-  iam_instance_profile        = aws_iam_instance_profile.CompilerExplorerRole.name
+  iam_instance_profile        = aws_iam_instance_profile.CeConanRole.name
   ebs_optimized               = false
   instance_type               = "t3a.small"
   monitoring                  = false
   key_name                    = "mattgodbolt"
   subnet_id                   = local.admin_subnet
-  vpc_security_group_ids      = [aws_security_group.CompilerExplorer.id]
+  vpc_security_group_ids      = [aws_security_group.Conan.id]
   associate_public_ip_address = true
   source_dest_check           = false
 
@@ -59,6 +65,12 @@ resource "aws_instance" "ConanNode" {
     volume_type           = "gp2"
     volume_size           = 10
     delete_on_termination = true
+    # Tags go on the root volume only. volume_tags would also rename the attached data volume,
+    # and the backup plan selects that volume by its Name tag.
+    tags = {
+      Name = "ConanNodeRoot"
+      Site = "CompilerExplorer"
+    }
   }
 
   tags = {
@@ -66,15 +78,16 @@ resource "aws_instance" "ConanNode" {
     Environment = "conan"
   }
 
-  volume_tags = {
-    Name = "ConanNodeRoot"
-    Site = "CompilerExplorer"
-  }
-
   metadata_options {
     http_tokens                 = "required"
     http_put_response_hop_limit = 1
     instance_metadata_tags      = "enabled"
+  }
+
+  # A new conan_image_id does not replace the instance by itself (as for the admin node):
+  # replace it deliberately with -replace=aws_instance.ConanNode.
+  lifecycle {
+    ignore_changes = [ami]
   }
 }
 
@@ -86,7 +99,7 @@ resource "aws_instance" "ConanNode" {
 # aws_volume_attachment.ebs_conanserver below and don't touch this resource.
 resource "aws_ebs_volume" "conan_data" {
   availability_zone = "us-east-1a"
-  size              = 1000
+  size              = 1500
   type              = "gp2"
   encrypted         = false
 
@@ -218,7 +231,7 @@ resource "aws_instance" "CEWinRunner" {
 
 resource "aws_instance" "CESMBServer" {
   ami                         = local.smbserver_image_id
-  iam_instance_profile        = aws_iam_instance_profile.CompilerExplorerRole.name
+  iam_instance_profile        = aws_iam_instance_profile.CeSmbServerRole.name
   ebs_optimized               = false
   instance_type               = "t4g.micro"
   monitoring                  = false

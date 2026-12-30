@@ -202,6 +202,11 @@ def blue_green_status(cfg: Config, detailed: bool):
 @click.option(
     "--ignore-hash-mismatch", help="Continue deployment even if files have unexpected hash values", is_flag=True
 )
+@click.option(
+    "--promote-discovery",
+    help="If the version has no discovery for this environment, copy it from the matching staging one without asking",
+    is_flag=True,
+)
 @click.option("--skip-compiler-check", help="Skip compiler registration check before switching traffic", is_flag=True)
 @click.option(
     "--compiler-timeout",
@@ -220,6 +225,7 @@ def blue_green_deploy(
     dry_run_notify: bool,
     check_notifications: bool,
     ignore_hash_mismatch: bool,
+    promote_discovery: bool,
     skip_compiler_check: bool,
     compiler_timeout: int,
     version: str | None,
@@ -349,6 +355,7 @@ def blue_green_deploy(
             version=version,
             branch=branch,
             ignore_hash_mismatch=ignore_hash_mismatch,
+            promote_discovery=promote_discovery,
             skip_compiler_check=skip_compiler_check,
             compiler_timeout=compiler_timeout,
         )
@@ -397,7 +404,6 @@ def blue_green_deploy(
         return
     except ClientError as e:
         print(f"\nDeployment failed: {e}")
-        print("The inactive ASG may be partially scaled. Check status and clean up if needed.")
         raise
 
 
@@ -504,10 +510,14 @@ def blue_green_shutdown(cfg: Config, skip_confirmation: bool):
 
     # Check if active ASG has any instances
     asg_info = get_asg_info(active_asg)
-    if not asg_info or asg_info["DesiredCapacity"] == 0:
+    if not asg_info:
+        raise click.ClickException(f"Could not look up {active_asg}, so nothing has been changed")
+    if asg_info["DesiredCapacity"] == 0:
         print(
             f"{cfg.env.value.capitalize()} environment is already shut down (active {active_color} ASG has 0 instances)"
         )
+        if cfg.env.path_pattern:
+            deployment.serve_shut_down_page()
         return
 
     current_capacity = asg_info["DesiredCapacity"]
@@ -527,8 +537,10 @@ def blue_green_shutdown(cfg: Config, skip_confirmation: bool):
         # Need to set minimum size to 0 first, then scale down
         reset_asg_min_size(active_asg, 0)
         scale_asg(active_asg, 0)
+        if cfg.env.path_pattern:
+            deployment.serve_shut_down_page()
         print(f"✅ {cfg.env.value.capitalize()} environment shut down successfully")
-        print(f"To restart: run 'ce --env {cfg.env.value} blue-green deploy' or scale up manually")
+        print(f"To restart: run 'ce --env {cfg.env.value} blue-green deploy'")
     except ClientError as e:
         print(f"Shutdown failed: {e}")
         raise

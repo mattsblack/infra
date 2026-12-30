@@ -5,7 +5,7 @@
   "author": "Compiler Explorer Authors",
   "license": "MIT",
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   },
   "scripts": {
     "lint": "eslint --max-warnings=0 . --fix",
@@ -27,6 +27,8 @@
   },
   "dependencies": {
     "@aws-sdk/client-apigatewaymanagementapi": "^3.985.0",
-    "@aws-sdk/client-dynamodb": "^3.985.0"
+    "@aws-sdk/client-dynamodb": "^3.985.0",
+    "@aws-sdk/client-identitystore": "^3.1197.0",
+    "@aws-sdk/client-ssm": "^3.1197.0"
   }
 }

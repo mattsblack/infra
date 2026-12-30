@@ -12,11 +12,19 @@ help: # with thanks to Ben Rady
 	@grep -E '^[0-9a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 PACKER ?= packer
+SSM_PLUGIN_DIR:=$(CURDIR)/.session-manager-plugin
+SSM_PLUGIN:=$(SSM_PLUGIN_DIR)/session-manager-plugin
+# Linux images are built over Session Manager (ssh_interface), which needs the plugin on PATH.
+PACKER_SSM = PATH="$(SSM_PLUGIN_DIR):$$PATH" $(PACKER)
+# The local docker images have no instance role, so they get a copy of your current AWS credentials. With SSO those
+# expire within hours. Needs version 2 of the AWS CLI.
+PACKER_LOCAL = creds="$$(aws configure export-credentials --format env)" && eval "$$creds" && $(PACKER)
 
 $(CURDIR)/.uv/uv:
 	@echo "Installing uv..."
 	@mkdir -p $(dir $@)
-	@curl -LsSf https://astral.sh/uv/install.sh | UV_NO_MODIFY_PATH=1 UV_INSTALL_DIR=$(CURDIR)/.uv sh -s
+	@curl -LsSf --retry 3 --retry-connrefused https://astral.sh/uv/install.sh | UV_NO_MODIFY_PATH=1 UV_INSTALL_DIR=$(CURDIR)/.uv sh -s
+	@test -x $@ || { echo "uv install failed: $@ is missing"; exit 1; }
 
 # Only require local uv installation if system uv is not available
 # When UV_SYSTEM is set, UV_BIN points to the system uv, so no dependency needed
@@ -26,66 +34,64 @@ $(UV_BIN):
 	@true
 endif
 
-config.json: make_json.py | $(UV_DEPS)
-	$(UV_BIN) run python make_json.py
-
 .PHONY: packer
-packer: config.json ## Builds the base image for compiler explorer nodes
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/node.pkr.hcl
+packer: $(SSM_PLUGIN) ## Builds the base image for compiler explorer nodes
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/node.pkr.hcl
 
 .PHONY: packer-local
-packer-local: config.json ## Builds a local docker version of the compiler explorer node image
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/local.pkr.hcl
+packer-local: ## Builds a local docker version of the compiler explorer node image
+	$(PACKER_LOCAL) build -timestamp-ui $(EXTRA_ARGS) packer/local.pkr.hcl
 
 .PHONY: packer-admin
-packer-admin: config.json  ## Builds the base image for the admin server
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/admin.pkr.hcl
+packer-admin: $(SSM_PLUGIN)  ## Builds the base image for the admin server
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/admin.pkr.hcl
 
 .PHONY: packer-conan
-packer-conan: config.json  ## Builds the base image for the CE conan-server
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/conan.pkr.hcl
+packer-conan: $(SSM_PLUGIN)  ## Builds the base image for the CE conan-server
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/conan.pkr.hcl
 
 .PHONY: packer-gpu-node
-packer-gpu-node: config.json  ## Builds the base image for the CE gpu nodes
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/gpu-node.pkr.hcl
+packer-gpu-node: $(SSM_PLUGIN)  ## Builds the base image for the CE gpu nodes
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/gpu-node.pkr.hcl
 
 .PHONY: packer-aarch64-node
-packer-aarch64-node: config.json  ## Builds the base image for the CE aarch64 nodes
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/aarch64-node.pkr.hcl
+packer-aarch64-node: $(SSM_PLUGIN)  ## Builds the base image for the CE aarch64 nodes
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/aarch64-node.pkr.hcl
 
 .PHONY: packer-smb
-packer-smb: config.json  ## Builds the base image for the CE smb-server
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/smb.pkr.hcl
+packer-smb: $(SSM_PLUGIN)  ## Builds the base image for the CE smb-server
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/smb.pkr.hcl
 
 .PHONY: packer-smb-local
-packer-smb-local: config.json  ## Builds the base image for the CE smb-server for local testing
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/smb-local.pkr.hcl
+packer-smb-local:  ## Builds the base image for the CE smb-server for local testing
+	$(PACKER_LOCAL) build -timestamp-ui $(EXTRA_ARGS) packer/smb-local.pkr.hcl
 
 .PHONY: packer-win
-packer-win: config.json  ## Builds the base image for the CE windows
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/win.pkr.hcl
-
-.PHONY: packer-builder
-packer-builder: config.json  ## Builds the base image for the CE builder
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/builder.pkr.hcl
+packer-win:  ## Builds the base image for the CE windows
+	$(PACKER) build -timestamp-ui $(EXTRA_ARGS) packer/win.pkr.hcl
 
 .PHONY: packer-ce-router
-packer-ce-router: config.json  ## Builds the base image for the CE router
-	$(PACKER) build -timestamp-ui -var-file=config.json $(EXTRA_ARGS) packer/ce-router.pkr.hcl
+packer-ce-router: $(SSM_PLUGIN)  ## Builds the base image for the CE router
+	$(PACKER_SSM) build -timestamp-ui $(EXTRA_ARGS) packer/ce-router.pkr.hcl
 
 .PHONY: clean
 clean:  ## Cleans up everything
-	rm -rf $(CURDIR)/.uv $(UV_VENV) uv.lock
+	rm -rf $(CURDIR)/.uv $(UV_VENV) $(SSM_PLUGIN_DIR) uv.lock
 
 .PHONY: update-admin
 update-admin:  ## Updates the admin website
 	aws s3 sync admin/ s3://compiler-explorer/admin/ --cache-control max-age=5 --metadata-directive REPLACE
 
 .PHONY: ce
-ce: $(UV_BIN) $(UV_DEPS)  ## Installs and configures the python environment needed for the various admin commands
+ce: $(UV_BIN) $(UV_DEPS) $(SSM_PLUGIN)  ## Installs and configures the python environment needed for the various admin commands
 
 $(UV_DEPS): $(UV_BIN) pyproject.toml
 	$(UV_BIN) sync --no-install-project
+	@touch $@
+
+# For `ce admin login --ssm`; the pinned version lives in bin/lib/ssm_plugin.py
+$(SSM_PLUGIN): bin/lib/ssm_plugin.py | $(UV_DEPS)
+	$(UV_BIN) run python -m lib.ssm_plugin $(SSM_PLUGIN_DIR)
 	@touch $@
 
 PY_SOURCE_ROOTS:=bin/lib bin/test lambda

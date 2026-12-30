@@ -110,7 +110,7 @@ resource "aws_lambda_function" "events_onconnect" {
   role              = aws_iam_role.iam_for_lambda_events.arn
   handler           = "events-onconnect.handler"
 
-  runtime       = "nodejs22.x"
+  runtime       = "nodejs26.x"
   architectures = ["arm64"]
 
   publish = true # Required for provisioned concurrency
@@ -128,7 +128,7 @@ resource "aws_lambda_function" "events_ondisconnect" {
   role              = aws_iam_role.iam_for_lambda_events.arn
   handler           = "events-ondisconnect.handler"
 
-  runtime       = "nodejs22.x"
+  runtime       = "nodejs26.x"
   architectures = ["arm64"]
 
   publish = true # Required for provisioned concurrency
@@ -148,7 +148,7 @@ resource "aws_lambda_function" "events_sendmessage" {
   memory_size       = 512 # Increased for better CPU and reduced GC pressure
   timeout           = 30  # Explicit timeout for API Gateway Management API calls
 
-  runtime       = "nodejs22.x"
+  runtime       = "nodejs26.x"
   architectures = ["arm64"]
 
   publish = true # Required for provisioned concurrency
@@ -211,21 +211,68 @@ resource "aws_lambda_permission" "events_sendmessage" {
   source_arn    = "${aws_apigatewayv2_api.events_api.execution_arn}/*/*"
 }
 
-# Provisioned concurrency to keep events lambdas warm
+# API Gateway invokes each lambda through its "live" alias, which follows the latest
+# published version. Provisioned concurrency is attached to the alias, so it only keeps
+# environments warm if invocations go through the alias too.
+resource "aws_lambda_alias" "events_sendmessage_live" {
+  name             = "live"
+  function_name    = aws_lambda_function.events_sendmessage.function_name
+  function_version = aws_lambda_function.events_sendmessage.version
+}
+
+resource "aws_lambda_permission" "events_sendmessage_live" {
+  statement_id  = "AllowExecutionFromAPIGateway"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.events_sendmessage.function_name
+  qualifier     = aws_lambda_alias.events_sendmessage_live.name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.events_api.execution_arn}/*/*"
+}
+
 resource "aws_lambda_provisioned_concurrency_config" "events_sendmessage" {
   function_name                     = aws_lambda_function.events_sendmessage.function_name
   provisioned_concurrent_executions = 5 # Increased for higher concurrent result processing
-  qualifier                         = aws_lambda_function.events_sendmessage.version
+  qualifier                         = aws_lambda_alias.events_sendmessage_live.name
+}
+
+resource "aws_lambda_alias" "events_onconnect_live" {
+  name             = "live"
+  function_name    = aws_lambda_function.events_onconnect.function_name
+  function_version = aws_lambda_function.events_onconnect.version
+}
+
+resource "aws_lambda_permission" "events_onconnect_live" {
+  statement_id  = "AllowExecutionFromAPIGateway"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.events_onconnect.function_name
+  qualifier     = aws_lambda_alias.events_onconnect_live.name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.events_api.execution_arn}/*/*"
 }
 
 resource "aws_lambda_provisioned_concurrency_config" "events_onconnect" {
   function_name                     = aws_lambda_function.events_onconnect.function_name
   provisioned_concurrent_executions = 1
-  qualifier                         = aws_lambda_function.events_onconnect.version
+  qualifier                         = aws_lambda_alias.events_onconnect_live.name
+}
+
+resource "aws_lambda_alias" "events_ondisconnect_live" {
+  name             = "live"
+  function_name    = aws_lambda_function.events_ondisconnect.function_name
+  function_version = aws_lambda_function.events_ondisconnect.version
+}
+
+resource "aws_lambda_permission" "events_ondisconnect_live" {
+  statement_id  = "AllowExecutionFromAPIGateway"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.events_ondisconnect.function_name
+  qualifier     = aws_lambda_alias.events_ondisconnect_live.name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.events_api.execution_arn}/*/*"
 }
 
 resource "aws_lambda_provisioned_concurrency_config" "events_ondisconnect" {
   function_name                     = aws_lambda_function.events_ondisconnect.function_name
   provisioned_concurrent_executions = 1
-  qualifier                         = aws_lambda_function.events_ondisconnect.version
+  qualifier                         = aws_lambda_alias.events_ondisconnect_live.name
 }

@@ -16,24 +16,6 @@ resource "aws_alb" "GccExplorerApp" {
   }
 }
 
-resource "aws_alb" "InternalServices" {
-  idle_timeout = 60
-  internal     = false
-  name         = "InternalServices"
-  security_groups = [
-    aws_security_group.InternalServicesAlb.id
-  ]
-  subnets = local.all_subnet_ids
-
-  enable_deletion_protection = false
-
-  access_logs {
-    bucket  = aws_s3_bucket.compiler-explorer-logs.bucket
-    prefix  = "elb-internal"
-    enabled = true
-  }
-}
-
 resource "aws_alb_listener" "compiler-explorer-alb-listen-http" {
   lifecycle {
     # Ignore changes to the default_action since it's managed by blue-green deployment
@@ -251,27 +233,50 @@ resource "aws_alb_listener_rule" "compiler-explorer-alb-listen-https-aarch64stag
   listener_arn = aws_alb_listener.compiler-explorer-alb-listen-https.arn
 }
 
-resource "aws_alb_listener" "ceconan-alb-listen-http" {
-  default_action {
-    type             = "forward"
-    target_group_arn = aws_alb_target_group.conan.arn
+resource "aws_alb_listener_rule" "compiler-explorer-alb-listen-https-profileprod" {
+  lifecycle {
+    # Ignore changes to the action since it's managed by blue-green deployment
+    ignore_changes = [action]
   }
 
-  load_balancer_arn = aws_alb.InternalServices.arn
-  port              = 1080
-  protocol          = "HTTP"
+  priority = 211
+  action {
+    type = "forward"
+    # This target group ARN is managed by blue-green deployment process
+    # The initial value doesn't matter as it will be overridden
+    target_group_arn = module.profileprod_blue_green.target_group_arns["blue"]
+  }
+  condition {
+    path_pattern {
+      values = [
+        "/profileprod*"
+      ]
+    }
+  }
+  listener_arn = aws_alb_listener.compiler-explorer-alb-listen-https.arn
 }
 
-resource "aws_alb_listener" "ceconan-alb-listen-https" {
-  default_action {
-    type             = "forward"
-    target_group_arn = aws_alb_target_group.conan.arn
+resource "aws_alb_listener_rule" "compiler-explorer-alb-listen-https-profilestaging" {
+  lifecycle {
+    # Ignore changes to the action since it's managed by blue-green deployment
+    ignore_changes = [action]
   }
-  load_balancer_arn = aws_alb.InternalServices.arn
-  port              = 1443
-  protocol          = "HTTPS"
-  ssl_policy        = "ELBSecurityPolicy-2015-05"
-  certificate_arn   = data.aws_acm_certificate.godbolt-org-et-al.arn
+
+  priority = 221
+  action {
+    type = "forward"
+    # This target group ARN is managed by blue-green deployment process
+    # The initial value doesn't matter as it will be overridden
+    target_group_arn = module.profilestaging_blue_green.target_group_arns["blue"]
+  }
+  condition {
+    path_pattern {
+      values = [
+        "/profilestaging*"
+      ]
+    }
+  }
+  listener_arn = aws_alb_listener.compiler-explorer-alb-listen-https.arn
 }
 
 resource "aws_alb_target_group" "lambda" {

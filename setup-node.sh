@@ -4,7 +4,7 @@ set -exuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-env EXTRA_NFS_ARGS=",ro" "${DIR}/setup-common.sh"
+env EXTRA_NFS_ARGS=",ro" SKIP_MAIL_SETUP=1 "${DIR}/setup-common.sh"
 
 apt-get -y update
 apt-get -y install software-properties-common
@@ -28,13 +28,13 @@ apt-get install -y \
     gnat \
     jq \
     libapparmor-dev \
+    libcap2-bin \
     libc6-dev:i386 \
     libc6-dev-i386 \
     libdatetime-perl \
     libelf-dev \
     libffi-dev \
     libgmp3-dev \
-    libnginx-mod-http-brotli-filter \
     libnl-route-3-dev \
     libpciaccess0 \
     libprotobuf-dev \
@@ -43,7 +43,6 @@ apt-get install -y \
     linux-libc-dev \
     make \
     nfs-common \
-    nginx \
     patch \
     pkg-config \
     protobuf-compiler \
@@ -57,6 +56,13 @@ apt-get install -y \
     unzip \
     wget \
     xz-utils
+
+# perf only works with the kernel it was built for. The image boots the newest kernel installed,
+# which may be newer than the one running this bake, since setup-common.sh does a dist-upgrade.
+# Install the tools for exactly that kernel rather than the linux-tools-aws metapackage, which could
+# resolve to a newer kernel if one is published between the two apt-get updates.
+BOOT_KERNEL=$(find /boot -maxdepth 1 -name 'vmlinuz-*-aws' -printf '%f\n' | sed 's/^vmlinuz-//' | sort -V | tail -n1)
+apt-get install -y "linux-tools-${BOOT_KERNEL}"
 
 # Workaround for older Clang versions (3.5-4.0) that expect xlocale.h,
 # which was removed in newer glibc (folded into locale.h).
@@ -94,11 +100,8 @@ pushd /opt
 # node.js
 TARGET_NODE_VERSION="v$(cat "${DIR}/node-version")"
 echo "Installing node ${TARGET_NODE_VERSION}"
-curl -sL "https://nodejs.org/dist/${TARGET_NODE_VERSION}/node-${TARGET_NODE_VERSION}-linux-x64.tar.xz" | tar xJf - && mv "node-${TARGET_NODE_VERSION}-linux-x64" node
+curl -sL "https://nodejs.org/dist/${TARGET_NODE_VERSION}/node-${TARGET_NODE_VERSION}-linux-x64.tar.xz" | tar --no-same-owner -xJf - && mv "node-${TARGET_NODE_VERSION}-linux-x64" node
 popd
-
-cp nginx/nginx.conf /etc/nginx/nginx.conf
-systemctl restart nginx
 
 cp /infra/init/compiler-explorer.service /lib/systemd/system/compiler-explorer.service
 systemctl daemon-reload

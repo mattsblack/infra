@@ -31,13 +31,12 @@ from lib.builds_core import (
     deploy_staticfiles,
     deploy_staticfiles_windows,
     notify_sentry_deployment,
-    old_deploy_staticfiles,
     print_missing_version_hint,
 )
 from lib.cdn import DeploymentJob
 from lib.ce_utils import are_you_sure, confirm_action, confirm_branch, describe_current_release, display_releases
 from lib.cli import cli
-from lib.cli.runner import runner_discoveryexists
+from lib.discovery import discovery_exists
 from lib.env import Config, Environment
 from lib.releases import Release, Version, VersionSource
 
@@ -153,24 +152,21 @@ def builds_set_current(
             print(f"Found release {release}")
             to_set = release.key
     if to_set is not None and release is not None:
-        if cfg.env.discovery_required and not runner_discoveryexists(cfg.env.value, str(release.version)):
+        if cfg.env.discovery_required and not discovery_exists(cfg.env.value, str(release.version)):
             if not confirm_action(
                 f"Compiler discovery has not run for {cfg.env.value}/{release.version}, are you sure you want to continue?"
             ):
                 sys.exit(1)
 
         log_new_build(cfg, to_set)
-        if release and release.static_key:
-            if cfg.env.is_windows:
-                if not deploy_staticfiles_windows(release, ignore_hash_mismatch=ignore_hash_mismatch):
-                    print("...aborted due to deployment failure!")
-                    sys.exit(1)
-            else:
-                if not deploy_staticfiles(release, ignore_hash_mismatch=ignore_hash_mismatch):
-                    print("...aborted due to deployment failure!")
-                    sys.exit(1)
+        if cfg.env.is_windows:
+            if not deploy_staticfiles_windows(release, ignore_hash_mismatch=ignore_hash_mismatch):
+                print("...aborted due to deployment failure!")
+                sys.exit(1)
         else:
-            old_deploy_staticfiles(branch, to_set)
+            if not deploy_staticfiles(release, ignore_hash_mismatch=ignore_hash_mismatch):
+                print("...aborted due to deployment failure!")
+                sys.exit(1)
         set_current_key(cfg, to_set)
         if release:
             notify_sentry_deployment(cfg, release)

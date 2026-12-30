@@ -15,17 +15,18 @@ Tick through this; do not read it as background.
       on your machine — this is the rollback lever.)
 - [ ] Run `ce ce-router disable -e beta` once, before enabling anything, so the rollback
       path is known-good rather than assumed.
-- [ ] Decide fix-or-accept on the **four-way 60s timeout stack** — CloudFront
-      `origin_read_timeout`, ALB `idle_timeout`, nginx `proxy_read_timeout`, router
-      `timeoutSeconds` are all exactly 60, as is compilation queue `message_retention_seconds`.
+- [ ] Decide fix-or-accept on the **three-way 60s timeout stack** — CloudFront
+      `origin_read_timeout`, ALB `idle_timeout` and router
+      `timeoutSeconds` are all exactly 60. (Compilation queue retention is now 360s, the
+      asynchronous wait; workers drop a synchronous request near its own 60s deadline.)
       **Measured, not theoretical:** under the beta ramp below, every one of 203 overrun
       requests came back as `HTTP 504`, not the router's `408`. The gateway wins the race,
       so the user gets an opaque gateway page and the router never gets to say what went
-      wrong. Stagger outward — router shortest, then nginx, ALB, CloudFront — so the
+      wrong. Stagger outward — router shortest, then ALB, CloudFront — so the
       innermost layer owns the error.
 
 Already fixed, deployed and confirmed by a beta smoke run: the `ce ce-router` group
-collision, the subscription row TTL, compilation queue retention (300s → 60s), the
+collision, the subscription row TTL, compilation queue retention (300s → 60s, since raised to 360s for async), the
 URL-forwarding `content-length` bug (ce-router `0.3.0`), and compiler-explorer#9148 and
 #9149. compiler-explorer#9151 is merged but can only be confirmed by section E.
 
@@ -70,7 +71,7 @@ Every check below is a false negative until this is done.
 - [x] Confirm `compilequeue.is_worker=true` and `compilequeue.events_url` for the env.
 - [x] Record baselines: SQS `ApproximateNumberOfMessagesVisible` and
       `ApproximateAgeOfOldestMessage` per colour, ALB target 5xx, `ce_sqs_compilations_total`,
-      and DynamoDB `ThrottledRequests` on `events-connections` (see §5.3).
+      and DynamoDB `ThrottledRequests` on `events-connections`.
 - [x] Capture the latency profile via the current non-router path, for a before/after.
 
 ## C. Functional matrix
@@ -106,8 +107,8 @@ exercises nothing.
   - [x] with `bypassCache` set
   - [x] from a **project build** (the `delayCaching` path)
   - [x] sized within ~1KB of 31KiB
-      Any `An internal error has occurred while retrieving the compilation result` is a
-      fail (F-19/F-20, §S8).
+      Any `An internal error has occurred while retrieving the compilation result` (F-19) or
+      `The compilation result was too large to return` (F-20) is a fail (§S8).
 - [x] Response >1MB — confirm the client receives it intact.
 
 ### Running section C automatically
@@ -241,9 +242,9 @@ so these only ever surface as user reports. Two are covered by `ce ce-router smo
       flapping socket never exhausts its budget and never fails the healthcheck while
       returning 500s (F-02). Confirm what the target group does.
 - [ ] **Force an unacked result** — kill the router before a result arrives and let the
-      worker retransmit. Measure how long that instance stops pulling (F-24).
-- [ ] **Force an orphaned result** — pause a worker past the router's deadline. Now that
-      retention is 60s this should be much rarer; confirm. Not pass/fail — measure, and
+      worker retransmit. Measure how long that instance stops pulling (§5.2).
+- [ ] **Force an orphaned result** — pause a worker past the router's deadline. Workers now
+      drop requests near their deadline and don't send late results, so this should be rare; confirm. Not pass/fail — measure, and
       record whether the worker can distinguish "nobody listening" from "ack lost" (it
       cannot, S9.1).
 - [ ] **Restart a worker mid-compile** — in-flight requests should 408 cleanly, not 502.
@@ -253,8 +254,8 @@ so these only ever surface as user reports. Two are covered by `ce ce-router smo
       still not covered — `reconnectAttempts` resets on every open, so it never trips the
       counter (F-02).
 - [ ] Grep the events Lambda logs for `No sender found for GUID` and
-      `Failed to subscribe <conn> to <guid>` — the latter is F-04b, a silently lost
-      subscription.
+      `Failed to subscribe <conn> to <guid>` — the latter is F-04b, which the user
+      sees as a `500`.
 
 ## F. Blue-green interaction
 
@@ -288,7 +289,7 @@ half, which is cached with no expiry.
 - [ ] **Run ≥3 hours continuously** to cross API Gateway's 2-hour forced WebSocket close
       on both router and worker. Watch for a step change in timeout rate near the 2h mark.
 - [ ] **Include a >10-minute idle gap**, then compile immediately — API Gateway's idle
-      timeout, and the worker has no application-level liveness check (F-27).
+      timeout. The worker's heartbeat (F-27) should keep its connection open.
 - [x] **Test with a worker fleet, not a single instance.** Six workers carried 8.7 req/s at
       100% with the same code that collapsed to ~1% at 6.2 req/s on one, so a bad result from
       a one-instance beta says nothing about prod. The scale-out lag reproduced on this run
@@ -299,8 +300,8 @@ half, which is cached with no expiry.
       than relying on worker capacity. Done 2026-09-23 with a 1 → 20 req/s ramp against beta
       (`ce --env beta ce-router load`), mixed payload sizes, aborting on the shared table's
       throttle alarms. `events-connections` peaked at 18 WCU/s against a base of 10 and
-      **throttled zero times** — burst capacity plus the 200 WCU ceiling absorbed it, so
-      §5.3 no longer bites at this rate. What broke instead was worker capacity; see below.
+      **throttled zero times** — burst capacity plus the 200 WCU ceiling absorbed it. The table
+      is `PAY_PER_REQUEST` now. What broke instead was worker capacity; see below.
 - [x] **Know the ceiling a single-IP load test can reach.** The `RateLimitPost` rule on the
       `CompilerExplorer` WAF blocks at 12000 POSTs per 300s per source IP - 40/s - answering
       `429` with `Retry-After: 300`. A ramp from one machine cannot probe the router tier
@@ -311,8 +312,8 @@ half, which is cached with no expiry.
       (2 worker threads, ~1s each). At 3.6 req/s p50 latency was already 17.7s; by 6.2 req/s
       every request failed. Size the cutover against ~2 req/s per instance, not against
       request rate alone.
-- [ ] Watch whether SQS receive throughput plateaus — `MessageGroupId` is a constant, so
-      FIFO serialises receives environment-wide.
+- [ ] Watch whether SQS receive throughput plateaus. `MessageGroupId` is now the request's
+      guid, so FIFO no longer serialises receives environment-wide.
 - [x] **Verify compiler-explorer#9160 under overload.** Done on beta with one worker pinned
       and heavy payloads at 1.5 req/s: orphaned results now log 1.00 "No listeners" entries per
       GUID against exactly 4.00 before the fix, so each one costs a single send and one 3s
@@ -342,14 +343,14 @@ watching. An `ApproximateAgeOfOldestMessage` alert is worth adding before stagin
 
 ## H2. Switching prod's scaling to the queue
 
-Prod scales on CPU today. Under the router that is the wrong signal - not because CPU is
-inaccurate, but because it is late: it rises only once compilation is already loading the
-instance, whereas the queue metrics see the work arriving. Prod serves almost no web traffic
+Prod now scales on the queue. This section records how it was switched from CPU, which is the
+wrong signal under the router. That is not because CPU is inaccurate, but because it is late:
+it rises only once compilation is already loading the instance, whereas the queue metrics see the work arriving. Prod serves almost no web traffic
 (static content is on S3 behind CloudFront, the rest is cached), so nothing else is relying on
 CPU to size the fleet.
 
 One variable controls it. `prod_queue_scaling` in `terraform/prod-blue-green.tf` defaults to
-`false`, meaning the cpu-tracker policy exists and the queue policies do not.
+`true`, meaning the queue policies exist and the cpu-tracker policy does not.
 
 **To switch:**
 
@@ -358,15 +359,14 @@ cd terraform
 terraform apply -var 'prod_queue_scaling=true' \
   -target=aws_autoscaling_policy.prod_blue_compilation_scaling \
   -target=aws_autoscaling_policy.prod_green_compilation_scaling \
-  -target=aws_autoscaling_policy.prod_blue_arrival_rate_scaling \
-  -target=aws_autoscaling_policy.prod_green_arrival_rate_scaling \
+  -target=aws_autoscaling_policy.prod_blue_slot_utilisation_scaling \
+  -target=aws_autoscaling_policy.prod_green_slot_utilisation_scaling \
   -target=module.prod_blue_green.aws_autoscaling_policy.color
 ```
 
-Expect `4 to add, 2 to destroy`. To revert, run the same command without the `-var`; see
-section I.
+Expect `4 to add, 2 to destroy`. To revert, see section I.
 
-- [ ] Commit the flip, so the repository and reality agree. Leaving prod running on a `-var`
+- [x] Commit the flip, so the repository and reality agree. Leaving prod running on a `-var`
       that is not in the configuration means the next person to run a plan silently reverts it.
 - [ ] Watch `ApproximateAgeOfOldestMessage` on the active colour's queue. It is the clearest
       signal that scaling is not keeping up, because it compares directly against the router's
@@ -395,8 +395,8 @@ cd terraform
 terraform apply -var 'prod_queue_scaling=false' \
   -target=aws_autoscaling_policy.prod_blue_compilation_scaling \
   -target=aws_autoscaling_policy.prod_green_compilation_scaling \
-  -target=aws_autoscaling_policy.prod_blue_arrival_rate_scaling \
-  -target=aws_autoscaling_policy.prod_green_arrival_rate_scaling \
+  -target=aws_autoscaling_policy.prod_blue_slot_utilisation_scaling \
+  -target=aws_autoscaling_policy.prod_green_slot_utilisation_scaling \
   -target=module.prod_blue_green.aws_autoscaling_policy.color
 ```
 

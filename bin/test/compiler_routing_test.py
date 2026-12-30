@@ -4,12 +4,15 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
 from lib.compiler_routing import (
     CompilerRoutingError,
     batch_delete_items,
     batch_write_items,
     calculate_routing_changes,
+    compilers_by_id,
     construct_environment_url,
+    fetch_compilers_from_instance,
     fetch_discovery_compilers,
     generate_queue_name,
     generate_routing_info,
@@ -123,8 +126,17 @@ class TestCompilerRouting(unittest.TestCase):
 
         self.assertEqual(result, expected)
         mock_requests.get.assert_called_once_with(
-            "https://godbolt.org/api/compilers?fields=id,exe,remote", headers={"Accept": "application/json"}, timeout=30
+            "https://godbolt.org/api/compilers?fields=id,exe,remote,alias",
+            headers={"Accept": "application/json"},
+            timeout=30,
         )
+
+    @patch("lib.compiler_routing.requests")
+    def test_fetch_discovery_compilers_skips_execution_only_environments(self, mock_requests):
+        """Execution-only environments have no compilers of their own to route to."""
+        for environment in ("aarch64prod", "aarch64staging", "profileprod", "profilestaging"):
+            self.assertEqual(fetch_discovery_compilers(environment), {})
+        mock_requests.get.assert_not_called()
 
     @patch("lib.compiler_routing.requests")
     def test_fetch_discovery_compilers_not_found(self, mock_requests):
@@ -161,7 +173,7 @@ class TestCompilerRouting(unittest.TestCase):
         fetch_discovery_compilers("staging")
 
         mock_requests.get.assert_called_once_with(
-            "https://godbolt.org/staging/api/compilers?fields=id,exe,remote",
+            "https://godbolt.org/staging/api/compilers?fields=id,exe,remote,alias",
             headers={"Accept": "application/json"},
             timeout=30,
         )
@@ -231,29 +243,9 @@ class TestCompilerRouting(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(len(result), 4)  # All 4 compilers should be included
 
-    def test_generate_queue_name_local_compiler(self):
-        """Test queue name generation for local compilers."""
-        compiler_data = {"id": "gcc-trunk", "exe": "/usr/bin/gcc"}
-
-        # Test production environment
-        result = generate_queue_name(compiler_data, "prod")
-        self.assertEqual(result, "prod-compilation-queue")
-
-        # Test staging environment
-        result = generate_queue_name(compiler_data, "staging")
-        self.assertEqual(result, "staging-compilation-queue")
-
-    def test_generate_queue_name_remote_compiler(self):
-        """Test queue name generation for remote compilers."""
-        compiler_data = {"id": "nvcc-12", "exe": "/usr/local/cuda/bin/nvcc", "remote": {"target": "gpu-cluster"}}
-
-        # Test production environment
-        result = generate_queue_name(compiler_data, "prod")
-        self.assertEqual(result, "gpu-compilation-queue")
-
-        # Test staging environment
-        result = generate_queue_name(compiler_data, "staging")
-        self.assertEqual(result, "staging-gpu-compilation-queue")
+    def test_generate_queue_name(self):
+        self.assertEqual(generate_queue_name("prod"), "prod-compilation-queue")
+        self.assertEqual(generate_queue_name("winprod"), "winprod-compilation-queue")
 
     def test_generate_routing_info_remote_compiler_url_env(self):
         """Test routing info generation for compilers with remote config in URL environment."""
@@ -263,17 +255,17 @@ class TestCompilerRouting(unittest.TestCase):
             "exe": "/dev/null",
             "remote": {
                 "target": "https://godbolt.org:443",
-                "path": "/winprod/api/compiler/remote-compiler/compile",
+                "path": "/aarch64prod/api/compiler/remote-compiler/compile",
             },
         }
 
-        # Test in winprod environment (which uses URL routing)
-        result = generate_routing_info(compiler_data, "winprod")
+        result = generate_routing_info(compiler_data, "prod")
 
         expected = {
             "queueName": "",
+            "queueEnvironment": "",
             "routingType": "url",
-            "targetUrl": "https://godbolt.org/winprod/api/compiler/remote-compiler/compile",
+            "targetUrl": "https://godbolt.org/aarch64prod/api/compiler/remote-compiler/compile",
         }
 
         self.assertEqual(result, expected)
@@ -286,15 +278,37 @@ class TestCompilerRouting(unittest.TestCase):
             "exe": "/dev/null",
             "remote": {
                 "target": "https://godbolt.org:443",
-                "path": "/prod/api/compiler/remote-compiler/compile",  # Points to prod (queue env)
+                "path": "/winprod/api/compiler/remote-compiler/compile",
             },
         }
 
-        # Test in staging environment - should use prod's routing strategy
+        # Queued to winprod's own queue, coloured by winprod's colour
+        result = generate_routing_info(compiler_data, "prod")
+
+        expected = {
+            "queueName": "winprod-compilation-queue",
+            "queueEnvironment": "winprod",
+            "routingType": "queue",
+            "targetUrl": "",
+        }
+
+        self.assertEqual(result, expected)
+
+    def test_generate_routing_info_staging_sends_winprod_remotes_to_winstaging(self):
+        compiler_data = {
+            "id": "remote-compiler",
+            "exe": "/dev/null",
+            "remote": {
+                "target": "https://godbolt.org:443",
+                "path": "/winprod/api/compiler/remote-compiler/compile",
+            },
+        }
+
         result = generate_routing_info(compiler_data, "staging")
 
         expected = {
-            "queueName": "gpu-compilation-queue",  # Remote compilers get GPU queue in prod
+            "queueName": "winstaging-compilation-queue",
+            "queueEnvironment": "winstaging",
             "routingType": "queue",
             "targetUrl": "",
         }
@@ -313,13 +327,13 @@ class TestCompilerRouting(unittest.TestCase):
             },
         }
 
-        # Test in gpu environment (which uses URL routing)
-        result = generate_routing_info(compiler_data, "gpu")
+        result = generate_routing_info(compiler_data, "prod")
 
         expected = {
-            "queueName": "",
-            "routingType": "url",
-            "targetUrl": "https://godbolt.org/gpu/api/compiler/null-exe-compiler/compile",
+            "queueName": "gpu-compilation-queue",
+            "queueEnvironment": "gpu",
+            "routingType": "queue",
+            "targetUrl": "",
         }
 
         self.assertEqual(result, expected)
@@ -359,6 +373,7 @@ class TestCompilerRouting(unittest.TestCase):
         expected = {
             "gcc-trunk": {
                 "queueName": "prod-compilation-queue",
+                "queueEnvironment": "",
                 "environment": "prod",
                 "lastUpdated": "2025-01-01T00:00:00",
                 "routingType": "queue",
@@ -367,6 +382,7 @@ class TestCompilerRouting(unittest.TestCase):
             },
             "nvcc-12": {
                 "queueName": "gpu-compilation-queue",
+                "queueEnvironment": "",
                 "environment": "prod",
                 "lastUpdated": "2025-01-01T00:00:00",
                 "routingType": "queue",
@@ -417,6 +433,29 @@ class TestCompilerRouting(unittest.TestCase):
         # Should not update gcc-trunk (unchanged)
         self.assertEqual(len(items_to_update), 0)
 
+    def test_calculate_routing_changes_moves_an_old_remote_row_to_its_queue(self):
+        current_compilers = {
+            "nvcc-12": {
+                "id": "nvcc-12",
+                "exe": "/dev/null",
+                "remote": {"target": "https://godbolt.org", "path": "/gpu/api/compiler/nvcc-12/compile"},
+            },
+        }
+        existing_table = {
+            "nvcc-12": {
+                "queueName": "",
+                "environment": "prod",
+                "routingType": "url",
+                "targetUrl": "https://godbolt.org/gpu/api/compiler/nvcc-12/compile",
+            },
+        }
+
+        _, _, items_to_update = calculate_routing_changes(current_compilers, existing_table, "prod")
+
+        self.assertEqual(items_to_update["nvcc-12"]["queueName"], "gpu-compilation-queue")
+        self.assertEqual(items_to_update["nvcc-12"]["queueEnvironment"], "gpu")
+        self.assertEqual(items_to_update["nvcc-12"]["routingType"], "queue")
+
     @patch("lib.compiler_routing.dynamodb_client")
     def test_batch_write_items_success(self, mock_dynamodb_client):
         """Test successful batch write operation."""
@@ -424,6 +463,7 @@ class TestCompilerRouting(unittest.TestCase):
             "gcc-trunk": {
                 "compilerId": "prod#gcc-trunk",
                 "queueName": "prod-compilation-queue",
+                "queueEnvironment": "",
                 "environment": "prod",
                 "lastUpdated": "2025-01-01T00:00:00",
                 "routingType": "queue",
@@ -510,7 +550,8 @@ class TestCompilerRouting(unittest.TestCase):
         """Test environment routing strategy lookup."""
         # Test configured environments
         self.assertEqual(get_environment_routing_strategy("prod"), "queue")
-        self.assertEqual(get_environment_routing_strategy("winprod"), "url")
+        self.assertEqual(get_environment_routing_strategy("winprod"), "queue")
+        self.assertEqual(get_environment_routing_strategy("aarch64prod"), "url")
         self.assertEqual(get_environment_routing_strategy("staging"), "queue")
 
         # Test unknown environment defaults to queue
@@ -538,6 +579,7 @@ class TestCompilerRouting(unittest.TestCase):
         result = generate_routing_info(compiler_data, "prod")
         expected = {
             "queueName": "prod-compilation-queue",
+            "queueEnvironment": "",
             "routingType": "queue",
             "targetUrl": "",
         }
@@ -548,11 +590,12 @@ class TestCompilerRouting(unittest.TestCase):
         compiler_data = {"id": "gcc-trunk", "exe": "/usr/bin/gcc"}
 
         # Test URL routing environment
-        result = generate_routing_info(compiler_data, "winprod")
+        result = generate_routing_info(compiler_data, "aarch64prod")
         expected = {
             "queueName": "",
+            "queueEnvironment": "",
             "routingType": "url",
-            "targetUrl": "https://godbolt.org/winprod/api/compiler/gcc-trunk/compile",
+            "targetUrl": "https://godbolt.org/aarch64prod/api/compiler/gcc-trunk/compile",
         }
         self.assertEqual(result, expected)
 
@@ -561,17 +604,19 @@ class TestCompilerRouting(unittest.TestCase):
         """Test successful compiler routing lookup."""
         mock_dynamodb_client.get_item.return_value = {
             "Item": {
-                "compilerId": {"S": "prod#gcc-trunk"},
-                "queueName": {"S": "prod-compilation-queue"},
+                "compilerId": {"S": "prod#msvc-19"},
+                "queueName": {"S": "winprod-compilation-queue"},
+                "queueEnvironment": {"S": "winprod"},
                 "environment": {"S": "prod"},
                 "routingType": {"S": "queue"},
                 "targetUrl": {"S": ""},
             }
         }
 
-        result = lookup_compiler_routing("gcc-trunk", "prod")
+        result = lookup_compiler_routing("msvc-19", "prod")
         expected = {
-            "queueName": "prod-compilation-queue",
+            "queueName": "winprod-compilation-queue",
+            "queueEnvironment": "winprod",
             "environment": "prod",
             "routingType": "queue",
             "targetUrl": "",
@@ -594,6 +639,7 @@ class TestCompilerRouting(unittest.TestCase):
         result = lookup_compiler_routing("msvc-19", "winprod")
         expected = {
             "queueName": "",
+            "queueEnvironment": "",
             "environment": "winprod",
             "routingType": "url",
             "targetUrl": "https://godbolt.org/winprod/api/compiler/msvc-19/compile",
@@ -652,6 +698,37 @@ class TestCompilerRouting(unittest.TestCase):
         self.assertIn("added", result)
         self.assertIn("updated", result)
         self.assertIn("deleted", result)
+
+
+def test_compilers_by_id_skips_entries_without_an_id():
+    assert compilers_by_id([{"id": "g151"}, {"id": ""}, {"exe": "/bin/x"}]) == {"g151": {"id": "g151"}}
+
+
+def test_compilers_by_id_lists_a_compiler_under_its_aliases():
+    new = {"id": "new", "alias": ["old", "older"]}
+    assert compilers_by_id([new]) == {"new": new, "old": new, "older": new}
+
+
+def test_compilers_by_id_prefers_a_real_id_to_an_alias():
+    real, other = {"id": "real"}, {"id": "other", "alias": ["real"]}
+    for compilers in ([real, other], [other, real]):
+        assert compilers_by_id(compilers) == {"real": real, "other": other}
+
+
+def test_compilers_by_id_rejects_a_reply_that_is_not_a_list_of_objects():
+    for reply in ([None], {"id": "g151"}, ["g151"], 3):
+        with pytest.raises(CompilerRoutingError, match="not a list of objects"):
+            compilers_by_id(reply)
+
+
+def test_fetch_compilers_from_instance_reports_a_malformed_reply_as_a_routing_error():
+    response = MagicMock()
+    response.json.return_value = [None]
+    with (
+        patch("lib.compiler_routing.requests.get", return_value=response),
+        pytest.raises(CompilerRoutingError),
+    ):
+        fetch_compilers_from_instance("10.0.0.1", "staging")
 
 
 if __name__ == "__main__":

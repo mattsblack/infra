@@ -1,11 +1,12 @@
-# Plots the arrival-rate scaling metric exactly as the ASG target-tracking policies compute it
-# (../prod-blue-green.tf, ../beta-blue-green.tf), so the graph and the scaler agree.
+# Plots the arrival-rate scaling metric exactly as beta's ASG target-tracking policies compute it
+# (../beta-blue-green.tf), so the graph and the scaler agree. Prod scales on other metrics
+# (../prod-blue-green.tf), so its graph has no target.
 locals {
   cloudwatch_datasource = { type = "cloudwatch", uid = "0sq-lf5Gz" }
   queue_scaling_colours = ["blue", "green"]
-  # target mirrors target_value on each environment's arrival-rate policy.
+  # target mirrors target_value on the environment's arrival-rate policy, and is null if it has none.
   queue_scaling_envs = [
-    { name = "prod", title = "Prod", target = 25 },
+    { name = "prod", title = "Prod", target = null },
     { name = "beta", title = "Beta", target = 20 },
   ]
   queue_scaling_env_colours = {
@@ -108,9 +109,12 @@ locals {
         panels    = []
       },
       merge(local.queue_scaling_timeseries_defaults, {
-        title       = "Arrivals per minute per healthy instance (target ${env.target})"
-        description = "The metric ${env.name}'s arrival-rate policy tracks: NumberOfMessagesSent on the colour's queue divided by its healthy target count, or the raw arrival rate when the colour has none. The ASG scales out while this sits above the dashed line."
-        gridPos     = { h = local.queue_scaling_panel_height, w = 8, x = 0, y = i * local.queue_scaling_row_height + 1 }
+        title = "Arrivals per minute per healthy instance${env.target == null ? "" : " (target ${env.target})"}"
+        description = join(" ", concat(
+          ["NumberOfMessagesSent on the colour's queue divided by its healthy target count, or the raw arrival rate when the colour has none."],
+          env.target == null ? [] : ["${env.name}'s arrival-rate policy tracks this: the ASG scales out while it sits above the dashed line."],
+        ))
+        gridPos = { h = local.queue_scaling_panel_height, w = 8, x = 0, y = i * local.queue_scaling_row_height + 1 }
         targets = flatten([
           for colour in local.queue_scaling_colours : [
             merge(local.queue_scaling_sent_queries["${env.name}-${colour}"], { hide = true }),
@@ -125,10 +129,10 @@ locals {
             custom = { thresholdsStyle = { mode = "dashed" } }
             thresholds = {
               mode = "absolute"
-              steps = [
-                { color = "transparent", value = null },
-                { color = "red", value = env.target },
-              ]
+              steps = concat(
+                [{ color = "transparent", value = null }],
+                [for target in [env.target] : { color = "red", value = target } if target != null],
+              )
             }
           }
           overrides = concat(local.queue_scaling_colour_overrides, local.queue_scaling_hidden_input_overrides)
@@ -146,7 +150,7 @@ locals {
       }),
       merge(local.queue_scaling_timeseries_defaults, {
         title       = "Healthy instances"
-        description = "HealthyHostCount (Maximum) per colour's target group; the divisor of the scaling metric."
+        description = "HealthyHostCount (Maximum) per colour's target group; the divisor of the arrivals per instance."
         gridPos     = { h = local.queue_scaling_panel_height, w = 8, x = 16, y = i * local.queue_scaling_row_height + 1 }
         targets     = [for colour in local.queue_scaling_colours : local.queue_scaling_healthy_queries["${env.name}-${colour}"]]
         fieldConfig = {
@@ -203,6 +207,9 @@ locals {
     "ce_project_build_executions_total",
     "ce_sqs_project_build_executions_total",
   ]
+  # Old Quick Bench links come as /q/<id> (looked up in the archive) or #<state> (code in the link), counted apart.
+  public_qb_opened_counters    = ["ce_quick_bench_link_hits_total", "ce_quick_bench_fragment_opens_total"]
+  public_qb_not_found_counters = ["ce_quick_bench_link_misses_total", "ce_quick_bench_fragment_failures_total"]
   # rate/increase drop __name__, so each counter is relabelled to keep `or` from discarding one.
   public_counter_sums = {
     for name, q in {
@@ -213,6 +220,8 @@ locals {
       compiles_rate_not_c = { counters = local.public_compile_counters, fn = "rate", range = "$__rate_interval", filter = ", language!~\"c(\\\\+\\\\+)?\"" }
       executions_6m       = { counters = local.public_execute_counters, fn = "increase", range = "360s", filter = "" }
       executions_rate     = { counters = local.public_execute_counters, fn = "rate", range = "$__rate_interval", filter = "" }
+      qb_opened_1w        = { counters = local.public_qb_opened_counters, fn = "increase", range = "1w", filter = "" }
+      qb_not_found_rate   = { counters = local.public_qb_not_found_counters, fn = "rate", range = "$__rate_interval", filter = "" }
       } : name => join(" or ", [
         for c in q.counters : "label_replace(${q.fn}(${c}{env=~\"${local.public_envs}\"${q.filter}}[${q.range}]), \"counter\", \"${c}\", \"\", \"\")"
     ])
@@ -227,14 +236,24 @@ locals {
     compiles_per_min_by_language       = "sum by (language) (${local.public_counter_sums.compiles_rate}) * 60"
     compiles_per_min_by_language_not_c = "sum by (language) (${local.public_counter_sums.compiles_rate_not_c}) * 60"
     executions_per_min_by_language     = "sum by (language) (${local.public_counter_sums.executions_rate}) * 60"
+    router_cache_hit_rate              = "sum(rate(ce_router_compilation_cache_total{env=~\"${local.public_envs}\", result=\"hit\"}[$__rate_interval])) / sum(rate(ce_router_compilation_cache_total{env=~\"${local.public_envs}\", result=~\"hit|miss|error\"}[$__rate_interval]))"
+    qb_archive_links_per_hour          = "sum(rate(ce_quick_bench_link_hits_total{env=~\"${local.public_envs}\"}[$__rate_interval])) * 3600"
+    qb_state_links_per_hour            = "sum(rate(ce_quick_bench_fragment_opens_total{env=~\"${local.public_envs}\"}[$__rate_interval])) * 3600"
+    qb_not_found_per_hour              = "sum(${local.public_counter_sums.qb_not_found_rate}) * 3600"
+    qb_links_last_week                 = "sum(${local.public_counter_sums.qb_opened_1w})"
+    benchmarks_per_hour_by_language    = "sum by (language) (rate(ce_benchmark_runs_total{env=~\"${local.public_envs}\"}[$__rate_interval])) * 3600"
+    benchmarks_last_week               = "sum(increase(ce_benchmark_runs_total{env=~\"${local.public_envs}\"}[1w]))"
   }
+  # The quick-bench.com redirector (../modules/quick_bench_redirect), which lives in the AWS root's state.
+  quick_bench_distribution_id = "EOQQZ44UH2EEH"
 }
 
 # Public stats page; stats.compiler-explorer.com redirects to its public share (../alb.tf).
 resource "grafana_dashboard" "public" {
   config_json = templatefile("${path.module}/dashboards/public.json.tftpl", {
-    expr  = local.public_exprs
-    about = file("${path.module}/dashboards/public-about.html")
+    expr                        = local.public_exprs
+    about                       = file("${path.module}/dashboards/public-about.html")
+    quick_bench_distribution_id = local.quick_bench_distribution_id
   })
 }
 
@@ -246,4 +265,9 @@ resource "grafana_dashboard_public" "public" {
   share                  = "public"
   time_selection_enabled = false
   annotations_enabled    = false
+}
+
+# Adopted from the UI (uid 8QNHEclVk). The JSON is the dashboard as exported, plus the SQS depth/age row.
+resource "grafana_dashboard" "queue_latencies" {
+  config_json = file("${path.module}/dashboards/queue-latencies.json")
 }

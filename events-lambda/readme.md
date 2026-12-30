@@ -1,6 +1,7 @@
 # Lambdas for execution/build-queue websocket mechanism
 
-Note these are 3 different lambda's in 1 directory
+Note these are 3 different lambda's in 1 directory. A fourth, `admin-approvals.js`, has nothing to do with them: it
+handles the Approve and Deny buttons of `ce admin run`, see [`docs/admin_run.md`](../docs/admin_run.md).
 
 How it works:
 
@@ -16,6 +17,13 @@ Each connection can now subscribe to multiple GUIDs simultaneously:
 - Subscriptions are stored as separate DynamoDB items using composite keys
 - Cache uses composite key format: `connectionId:subscription`
 - Partial unsubscription is supported (remove individual subscriptions while keeping others)
+
+## Acknowledged subscriptions
+
+`subscribe-with-ack: <guid>` subscribes like `subscribe: <guid>`, then replies `subscribed: <guid>` once the
+subscription is stored. A requester that waits for that reply before queueing its job knows the subscription is stored
+before the worker can answer. Plain `subscribe:` gets no reply, because older requesters
+treat any frame they receive as their result.
 
 ## Scenario
 

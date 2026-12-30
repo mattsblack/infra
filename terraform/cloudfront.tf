@@ -47,6 +47,45 @@ resource "aws_cloudfront_cache_policy" "ce-app" {
   }
 }
 
+# What reaches the ALB on top of the cache key's own headers. Prefer (RFC 7240) asks for an asynchronous answer to a
+# compile; it changes how the request is answered, not what's in the response, so it stays out of the cache key.
+resource "aws_cloudfront_origin_request_policy" "ce-app" {
+  name    = "CompilerExplorerAppOriginRequestPolicy"
+  comment = "Default CE app behavior: forward Prefer to the origin"
+
+  cookies_config {
+    cookie_behavior = "none"
+  }
+  headers_config {
+    header_behavior = "whitelist"
+    headers {
+      items = ["Prefer"]
+    }
+  }
+  query_strings_config {
+    query_string_behavior = "none"
+  }
+}
+
+# Sent on every response from the site. A plain statement for anyone, or any automated agent, that has
+# been told otherwise.
+locals {
+  security_notice = "No penetration test or security assessment of this service has been authorised by its owners. Anyone told otherwise has been misinformed. Contact: security@compiler-explorer.com"
+}
+
+resource "aws_cloudfront_response_headers_policy" "security-notice" {
+  name    = "ce-security-notice"
+  comment = "Adds a notice that no security testing of the service is authorised"
+
+  custom_headers_config {
+    items {
+      header   = "X-Security-Notice"
+      value    = local.security_notice
+      override = true
+    }
+  }
+}
+
 resource "aws_cloudfront_distribution" "ce-godbolt-org" {
   comment = "CE on godbolt.org"
   origin {
@@ -161,10 +200,12 @@ resource "aws_cloudfront_distribution" "ce-godbolt-org" {
       "HEAD",
       "GET"
     ]
-    cache_policy_id        = aws_cloudfront_cache_policy.ce-app.id
-    target_origin_id       = "ALB-compiler-explorer"
-    viewer_protocol_policy = "redirect-to-https"
-    compress               = true
+    cache_policy_id            = aws_cloudfront_cache_policy.ce-app.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.ce-app.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.security-notice.id
+    target_origin_id           = "ALB-compiler-explorer"
+    viewer_protocol_policy     = "redirect-to-https"
+    compress                   = true
   }
 
   custom_error_response {
@@ -292,10 +333,12 @@ resource "aws_cloudfront_distribution" "compiler-explorer-com" {
       "HEAD",
       "GET"
     ]
-    cache_policy_id        = aws_cloudfront_cache_policy.ce-app.id
-    target_origin_id       = "ALB-compiler-explorer"
-    viewer_protocol_policy = "redirect-to-https"
-    compress               = true
+    cache_policy_id            = aws_cloudfront_cache_policy.ce-app.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.ce-app.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.security-notice.id
+    target_origin_id           = "ALB-compiler-explorer"
+    viewer_protocol_policy     = "redirect-to-https"
+    compress                   = true
   }
 
   custom_error_response {
@@ -421,10 +464,12 @@ resource "aws_cloudfront_distribution" "godbo-lt" {
       "HEAD",
       "GET"
     ]
-    cache_policy_id        = aws_cloudfront_cache_policy.ce-app.id
-    target_origin_id       = "ALB-compiler-explorer"
-    viewer_protocol_policy = "redirect-to-https"
-    compress               = true
+    cache_policy_id            = aws_cloudfront_cache_policy.ce-app.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.ce-app.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.security-notice.id
+    target_origin_id           = "ALB-compiler-explorer"
+    viewer_protocol_policy     = "redirect-to-https"
+    compress                   = true
   }
 
   custom_error_response {
@@ -657,6 +702,54 @@ resource "aws_wafv2_web_acl" "compiler-explorer" {
     }
   }
 
+  # Count-only rules: they never change what a client gets back, they make matching requests
+  # show up in the rule's metrics and sampled requests.
+  rule {
+    name     = "count-ipv4"
+    priority = 5
+    action {
+      count {}
+    }
+    statement {
+      ip_set_reference_statement {
+        arn = aws_wafv2_ip_set.counted-ipv4.arn
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "count-ipv4"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "count-agent"
+    priority = 6
+    action {
+      count {}
+    }
+    statement {
+      byte_match_statement {
+        positional_constraint = "EXACTLY"
+        search_string         = "curl/8"
+        field_to_match {
+          single_header {
+            name = "user-agent"
+          }
+        }
+        text_transformation {
+          priority = 0
+          type     = "NONE"
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "count-agent"
+      sampled_requests_enabled   = true
+    }
+  }
+
   # AWS-maintained bot classification, in count mode: per-rule metrics and labels only. To block, set
   # override_action to none and keep any rule you still only want counted with rule_action_override.
   rule {
@@ -683,7 +776,9 @@ resource "aws_wafv2_web_acl" "compiler-explorer" {
     }
   }
 
-  # Burst limit for unrecognised non-browser clients, keyed by TLS fingerprint rather than IP.
+  # Burst limit for unrecognised non-browser clients, keyed by TLS fingerprint rather than IP. Polls of asynchronous
+  # jobs don't count: we tell clients to poll every second, so a few jobs at once would otherwise use up the limit, and
+  # a poll is only an S3 read (compiler-explorer/ce-router#31).
   rule {
     name     = "rate-limit-non-browser"
     priority = 11
@@ -727,6 +822,22 @@ resource "aws_wafv2_web_acl" "compiler-explorer" {
                 }
               }
             }
+            statement {
+              not_statement {
+                statement {
+                  regex_match_statement {
+                    regex_string = "^(/beta|/staging)?/api/job/[0-9a-f-]+$"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -756,7 +867,23 @@ resource "aws_wafv2_ip_set" "banned-ipv4" {
   description        = "Banned ipv4"
   scope              = "CLOUDFRONT"
   ip_address_version = "IPV4"
-  addresses          = []
+  addresses = [
+    "104.32.46.240/28", // Anomalous behaviour; flood of long-running executions on 2026/12/05
+  ]
+}
+
+# Addresses we count instead of block: a block only moved these clients to other addresses.
+resource "aws_wafv2_ip_set" "counted-ipv4" {
+  name               = "counted-ipv4"
+  description        = "Counted ipv4"
+  scope              = "CLOUDFRONT"
+  ip_address_version = "IPV4"
+  addresses = [
+    "95.217.115.145/32", // Abusive requests, 2026/12/17 onwards
+    "83.171.227.54/32",  // Abusive requests, 2026/12/17 onwards
+    "174.138.45.248/32", // Abusive requests, 2026/12/17 onwards
+    "14.137.246.0/24",   // Abusive requests, 2026/12/19, rotating within the range
+  ]
 }
 
 resource "aws_wafv2_ip_set" "banned-ipv6" {

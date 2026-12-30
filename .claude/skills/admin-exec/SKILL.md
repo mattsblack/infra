@@ -13,6 +13,15 @@ working around it.
 If SSH fails with `Permission denied (publickey)` or status 255, run `ssh-add -l`
 first. No identities usually means a password manager holding the key is locked;
 ask the user to unlock it and retry, rather than concluding they have no access.
+`admin exec` goes through Session Manager and pushes the agent's first key (or
+`CE_ADMIN_SSH_KEY`, or `--identity-file KEYFILE` before the command; there is no
+short `-i`) with EC2 Instance Connect. "Couldn't send your key" with an
+`AccessDeniedException` means the caller's AWS credentials may not push keys to the node; the node holds
+no other keys, so there is no way round it from here.
+
+An AI agent's AWS user (such as `mattgodbolt-agent`) can't push keys. For everything below it uses
+`ce admin run --reason WHY '<command>'` instead of `admin exec`, and a maintainer has to approve each one on
+Discord: see `docs/admin_run.md`.
 
 Work from the infra repo root; `bin/ce` is a relative path. If local `bin/ce`
 prints "python environment is out of date", run `make ce` locally. The message

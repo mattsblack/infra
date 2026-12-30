@@ -61,7 +61,7 @@ class GoModuleInstallable(Installable):
 ```
 
 See `bin/lib/installable/go_module.py` (Go) or
-`bin/lib/installable/crates_io.py` (Rust) as examples.
+`bin/lib/installable/rust.py` (Rust) as examples.
 
 Register the class in `bin/lib/installation.py` by adding it to
 `_INSTALLER_TYPES`:
@@ -78,12 +78,15 @@ The key must match the `type` field in your YAML entries.
 ### 3. Create a builder class
 
 Create `bin/lib/<language>_library_builder.py`. This is where the bulk
-of the work lives. The builder must:
+of the work lives. Extend `BaseLibraryBuilder` from
+`bin/lib/library_builder.py`, which loads the compiler properties, writes
+and runs the `conan export-pkg` script, uploads packages, and tracks
+success/failure via the Conan proxy server's API. The builder must:
 
-- Accept compiler properties, library config, and build parameters
+- Call `completeBuildConfig()` in its constructor
+- Implement `conan_package_lines()`, the body of the Conan recipe's
+  `package()`
 - For each compiler version, compile the library and package the output
-- Upload packages to Conan via `conan export-pkg` and `conan upload`
-- Track success/failure via the Conan proxy server's API
 
 The builder must expose a `makebuild(buildfor)` method that returns
 `[succeeded, skipped, failed]` counts.
@@ -97,19 +100,20 @@ token, so deferring the login until after the build will send
 Existing builders to reference:
 - `bin/lib/go_library_builder.py` -- Go (GOCACHE delta capture)
 - `bin/lib/rust_library_builder.py` -- Rust (Cargo)
-- `bin/lib/fortran_library_builder.py` -- Fortran (FPM)
-- `bin/lib/library_builder.py` -- C++ (cmake/make)
+- `bin/lib/fortran_library_builder.py` -- Fortran (FPM; extends the C++
+  builder, which chooses the compilers and architectures)
+- `bin/lib/library_builder.py` -- C++ (cmake/make), and the shared base
 
 ### 4. Wire the builder into the build dispatch
 
 In `bin/lib/installable/installable.py`, add an `elif` branch to the
-`build()` method (around line 270) that routes your `build_type` to your
+`build()` method that routes your `build_type` to your
 builder:
 
 ```python
 elif self.build_config.build_type == "gomod":
     gbuilder = GoLibraryBuilder(
-        _LOGGER, self.language, self.context[-1],
+        _LOGGER, self.language, self.library_name,
         self.target_name, self.install_context, self.build_config
     )
     return gbuilder.makebuild(buildfor)
@@ -188,6 +192,7 @@ bin/ce_install list-gh-build-commands-linux --per-lib 'libraries/<language>'
 bin/ce_install --dry-run build 'libraries/<language>/<name>' --buildfor <compiler_id>
 
 # Run tests and static checks
+make test
 make static-checks
 ```
 

@@ -13,7 +13,7 @@ resource "aws_ecr_repository" "explain" {
 
 data "aws_ecr_image" "explain" {
   repository_name = aws_ecr_repository.explain.name
-  image_tag       = "gh-177"
+  image_tag       = "gh-209"
 }
 
 resource "aws_lambda_function" "explain" {
@@ -93,6 +93,11 @@ data "aws_iam_policy_document" "explain_s3_access" {
       "s3:PutObject"
     ]
     resources = ["${aws_s3_bucket.claude-explain-cache-godbolt-org.arn}/*"]
+  }
+  statement {
+    # Without this, S3 reports a cache miss as AccessDenied instead of NoSuchKey.
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.claude-explain-cache-godbolt-org.arn]
   }
 }
 

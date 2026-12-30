@@ -25,7 +25,7 @@ from lib.builds_core import (
     set_version_for_deployment,
 )
 from lib.ce_utils import is_running_on_admin_node
-from lib.compiler_routing import update_compiler_routing_table
+from lib.compiler_routing import CompilerRoutingError, update_compiler_routing_table
 from lib.deployment_utils import (
     check_instance_health,
     clear_router_cache,
@@ -39,6 +39,21 @@ from lib.discovery import copy_discovery, discovery_exists
 from lib.env import Config
 
 LOGGER = logging.getLogger(__name__)
+
+
+# What a shut-down environment answers with. The load balancer allows 1024 bytes, so this loads the page CloudFront
+# shows for a 503, which says that the environment in the address is offline.
+SHUT_DOWN_PAGE = """<!doctype html>
+<title>Compiler Explorer</title>
+<noscript>This Compiler Explorer environment is currently offline.</noscript>
+<script>
+fetch('/admin/503.html').then(r => r.text()).then(page => {
+    document.open();
+    document.write(page);
+    document.close();
+});
+</script>
+"""
 
 
 class DeploymentCancelledException(Exception):
@@ -55,59 +70,12 @@ class BlueGreenDeployment:
         self.env = cfg.env.value
         self.running_on_admin_node = is_running_on_admin_node()
 
-        # Deployment state for signal handling
-        self._deployment_state: dict[str, Any] = {
-            "active_asg": None,
-            "inactive_asg": None,
-            "active_original_min": None,
-            "active_original_max": None,
-            "in_deployment": False,
-            "original_version_key": None,
-            "version_was_changed": False,
-        }
+        self._in_deployment = False
 
     def _cleanup_on_signal(self, signum, frame):
-        """Handle cleanup when deployment is interrupted by a signal."""
-        if not self._deployment_state["in_deployment"]:
-            # Not in a deployment, just exit
-            sys.exit(1)
-
-        LOGGER.warning(f"\n\nDeployment interrupted by signal {signum}!")
-        print("Performing cleanup...")
-
-        active_asg = self._deployment_state["active_asg"]
-        inactive_asg = self._deployment_state["inactive_asg"]
-        active_original_min = self._deployment_state["active_original_min"]
-        active_original_max = self._deployment_state["active_original_max"]
-        original_version_key = self._deployment_state.get("original_version_key")
-        version_was_changed = self._deployment_state.get("version_was_changed", False)
-
-        if active_original_min is not None and active_original_max is not None and active_asg:
-            print(f"Restoring original capacity settings for {active_asg}")
-            try:
-                restore_asg_capacity_protection(active_asg, active_original_min, active_original_max)
-            except ClientError as e:
-                LOGGER.warning(f"Failed to restore capacity settings for {active_asg}: {e}")
-
-        if inactive_asg:
-            # Reset to 0 since deployment was interrupted (inactive ASG)
-            print(f"Resetting minimum size of {inactive_asg} to 0")
-            try:
-                reset_asg_min_size(inactive_asg, min_size=0)
-            except ClientError as e:
-                LOGGER.warning(f"Failed to reset min size for {inactive_asg}: {e}")
-
-        # Rollback version if it was changed
-        if version_was_changed and original_version_key:
-            print(f"Rolling back version to {original_version_key}")
-            try:
-                set_current_key(self.cfg, original_version_key)
-                print("✓ Version rolled back successfully")
-            except ClientError as e:
-                LOGGER.error(f"Failed to rollback version: {e}")
-                LOGGER.error(f"You may need to manually set version back to {original_version_key}")
-
-        print("Cleanup complete. Exiting.")
+        """Turn SIGINT/SIGTERM into SystemExit, so that deploy()'s finally block does the cleanup."""
+        if self._in_deployment:
+            LOGGER.warning(f"\n\nDeployment interrupted by signal {signum}!")
         sys.exit(1)
 
     def _update_ssm_parameters(self, color: str, target_group_arn: str) -> None:
@@ -213,6 +181,33 @@ class BlueGreenDeployment:
 
         # Update SSM parameters
         self._update_ssm_parameters(new_color, new_tg_arn)
+
+    def serve_shut_down_page(self) -> None:
+        """Have the load balancer answer for this environment itself, until the next deploy or switch.
+
+        With no servers behind it, the load balancer would answer 503, which sets off the site-wide
+        5xx alarm whenever somebody crawls the pages of an environment we shut down on purpose.
+        """
+        if not self.cfg.env.path_pattern:
+            raise ValueError(f"{self.env} is the load balancer's default, so it can't be replaced by a page")
+        rule_arn = self.get_listener_rule_arn()
+        if not rule_arn:
+            raise ValueError(f"No listener rule found for environment {self.env}")
+
+        print(f"Answering requests for {self.env} with the offline page and a 404")
+        elb_client.modify_rule(
+            RuleArn=rule_arn,
+            Actions=[
+                {
+                    "Type": "fixed-response",
+                    "FixedResponseConfig": {
+                        "StatusCode": "404",
+                        "ContentType": "text/html",
+                        "MessageBody": SHUT_DOWN_PAGE,
+                    },
+                }
+            ],
+        )
 
     def get_current_capacity(self) -> int:
         """Get the current capacity of the active ASG."""
@@ -329,6 +324,7 @@ class BlueGreenDeployment:
         version: str | None = None,
         branch: str | None = None,
         ignore_hash_mismatch: bool = False,
+        promote_discovery: bool = False,
         skip_compiler_check: bool = False,
         compiler_timeout: int = 600,
     ) -> None:
@@ -357,7 +353,7 @@ class BlueGreenDeployment:
             LOGGER.warning("This means you'll be switching to existing instances rather than deploying fresh ones.")
             print("\nIf you want to:")
             print(
-                f"  • Switch traffic to existing {inactive_color} instances → use 'ce --env {self.env} blue-green switch'"
+                f"  • Switch traffic to existing {inactive_color} instances → use 'ce --env {self.env} blue-green switch {inactive_color}'"
             )
             print(f"  • Roll back to {inactive_color} → use 'ce --env {self.env} blue-green rollback'")
             print(f"  • Deploy fresh instances → run 'ce --env {self.env} blue-green cleanup' first, then deploy")
@@ -380,43 +376,29 @@ class BlueGreenDeployment:
                     print("Deployment cancelled.")
                     raise DeploymentCancelledException("Deployment cancelled by user")
 
-        # Track original min sizes for cleanup
         active_original_min = None
+        active_original_max = None
         deployment_succeeded = False
-        cleanup_handler_installed = False
-        old_sigint = None
-        old_sigterm = None
         original_version_key = None
         version_was_changed = False
+        # Once the inactive ASG has been scaled up, a failed deployment scales it back to 0.
+        inactive_scaled_up = False
+        # Set before the switch starts rather than after it returns: a switch that fails
+        # partway may already be sending traffic to the new colour, which must then not be
+        # scaled down or have the version rolled back under it.
+        traffic_switch_started = False
 
-        # Update deployment state for signal handler
-        self._deployment_state.update({
-            "active_asg": active_asg,
-            "inactive_asg": inactive_asg,
-            "active_original_min": None,  # Will be set after protection
-            "active_original_max": None,  # Will be set after protection
-            "in_deployment": True,
-            "original_version_key": None,
-            "version_was_changed": False,
-        })
-
-        # Install signal handlers for cleanup
+        self._in_deployment = True
         old_sigint = signal.signal(signal.SIGINT, self._cleanup_on_signal)
         old_sigterm = signal.signal(signal.SIGTERM, self._cleanup_on_signal)
-        cleanup_handler_installed = True
-
-        # Step 0: Protect active ASG from scaling during deployment
-        print(f"\nStep 0: Protecting active {active_color} ASG from scaling during deployment")
-        protection_result = protect_asg_capacity(active_asg)
-        if protection_result:
-            active_original_min, active_original_max = protection_result
-            # Update deployment state with the original sizes
-            self._deployment_state["active_original_min"] = active_original_min
-            self._deployment_state["active_original_max"] = active_original_max
-        else:
-            active_original_min, active_original_max = None, None
 
         try:
+            # Step 0: Protect active ASG from scaling during deployment
+            print(f"\nStep 0: Protecting active {active_color} ASG from scaling during deployment")
+            protection_result = protect_asg_capacity(active_asg)
+            if protection_result:
+                active_original_min, active_original_max = protection_result
+
             # Step 0.5: Set version after ASG is protected but before scaling
             if version:
                 # Get current version first for potential rollback
@@ -435,19 +417,24 @@ class BlueGreenDeployment:
                     # Discovery hasn't run - offer to promote one where that is possible
                     if self.cfg.env.discovery_sources:
                         source = self.cfg.env.discovery_sources[0].value
-                        if skip_confirmation:
+                        if promote_discovery and copy_discovery(source, self.env, version):
+                            release = check_compiler_discovery(self.cfg, version, branch)
+                            if not release:
+                                raise RuntimeError(f"Version {version} not found") from None
+                        elif skip_confirmation:
                             LOGGER.warning(f"{e}")
                             LOGGER.error(
                                 "--skip-confirmation cannot be used for production deployments without discovery."
                             )
                             LOGGER.error("Production deployments require either:")
                             LOGGER.error("  1. Existing discovery file for the version")
-                            LOGGER.error(f"  2. Manual confirmation to copy discovery from {source}")
+                            LOGGER.error(f"  2. --promote-discovery, to copy an existing discovery from {source}")
                             print("Deployment cancelled.")
                             raise DeploymentCancelledException(
                                 "Production deployments require manual confirmation"
                             ) from None
-                        release = self._handle_prod_missing_discovery(e, version, branch)
+                        else:
+                            release = self._handle_prod_missing_discovery(e, version, branch)
                     elif skip_confirmation:
                         # For non-prod environments, skip_confirmation is allowed
                         LOGGER.warning("%s", e)
@@ -469,13 +456,12 @@ class BlueGreenDeployment:
                     raise RuntimeError(f"Failed to set version {version}")
 
                 version_was_changed = True
-                self._deployment_state["original_version_key"] = original_version_key
-                self._deployment_state["version_was_changed"] = True
 
                 print(f"✓ Version {version} set successfully")
             # Step 1: Scale up inactive ASG with min size protection
             print(f"\nStep 1: Scaling up {inactive_asg} to {target_capacity} instances")
             print("         Setting minimum size to prevent autoscaling interference during deployment")
+            inactive_scaled_up = True
             scale_asg(inactive_asg, target_capacity, set_min_size=True)
 
             # Step 2: Wait for instances to be in service (running)
@@ -522,7 +508,7 @@ class BlueGreenDeployment:
                 if response not in ["yes", "y"]:
                     print("Deployment cancelled. Traffic remains on current instances.")
                     # Cleanup will happen in finally block
-                    return
+                    raise DeploymentCancelledException("Deployment cancelled by user")
 
             # Step 3.5: Check compiler registration (unless skipped)
             if not skip_compiler_check:
@@ -542,12 +528,13 @@ class BlueGreenDeployment:
                         response = input("Continue with deployment? (yes/no): ").strip().lower()
                         if response not in ["yes", "y"]:
                             print("Deployment cancelled due to compiler registration issues.")
-                            return
+                            raise DeploymentCancelledException("Deployment cancelled by user") from None
             else:
                 print("\nStep 3.5: Skipping compiler registration check (--skip-compiler-check)")
 
             # Step 4: Switch traffic to new color
             print(f"\nStep 4: Switching traffic to {inactive_color}")
+            traffic_switch_started = True
             self.switch_target_group(inactive_color)
 
             # Step 5: Reset minimum size to 1 to ensure ASG always has at least one instance
@@ -557,10 +544,6 @@ class BlueGreenDeployment:
                 f"\nStep 5: Resetting minimum size of {inactive_asg} to {min_size_after_deploy} (ensuring at least 1)"
             )
             reset_asg_min_size(inactive_asg, min_size=min_size_after_deploy)
-
-            # Step 5.5: Reset old active ASG minimum size to 0 (it's now inactive)
-            print(f"\nStep 5.5: Resetting minimum size of {active_asg} to 0 (now inactive)")
-            reset_asg_min_size(active_asg, min_size=0)
 
             # Step 6: Update compiler routing table
             print(f"\nStep 6: Updating compiler routing table for {self.env}")
@@ -582,7 +565,7 @@ class BlueGreenDeployment:
                 print(
                     f"  Compiler routing updated: {result['added']} added, {result['updated']} updated, {result['deleted']} deleted"
                 )
-            except ClientError as e:
+            except (ClientError, CompilerRoutingError) as e:
                 LOGGER.warning(f"Failed to update compiler routing table: {e}")
                 LOGGER.warning("Deployment will continue, but compiler routing may be out of date")
                 print(f"  ⚠️  Warning: Compiler routing update failed: {e}")
@@ -600,42 +583,67 @@ class BlueGreenDeployment:
             deployment_succeeded = True
 
         finally:
-            # Always restore active ASG capacity settings, regardless of success or failure
-            if active_original_min is not None and active_original_max is not None:
-                print(f"\nStep 7: Restoring original capacity settings for {active_asg}")
-                restore_asg_capacity_protection(active_asg, active_original_min, active_original_max)
-
-            # If deployment failed, also reset the inactive ASG min size
-            if not deployment_succeeded:
-                # Use 0 for failed deployments since it's still inactive
-                print(f"\nCleaning up: Resetting minimum size of {inactive_asg} to 0 after failed deployment")
-                reset_asg_min_size(inactive_asg, min_size=0)
-
-                # Rollback version if it was changed
-                if version_was_changed and original_version_key:
-                    print(f"\nRolling back version to {original_version_key}")
-                    try:
-                        set_current_key(self.cfg, original_version_key)
-                        print("✓ Version rolled back successfully")
-                    except ClientError as e:
-                        LOGGER.error(f"Failed to rollback version: {e}")
-                        LOGGER.error(f"You may need to manually set version back to {original_version_key}")
-
-            # Restore original signal handlers
-            if cleanup_handler_installed:
+            # Each cleanup step runs even if an earlier one raises. No error is swallowed: a
+            # later one carries the earlier one as its context. The signal handlers stay in
+            # place until the end, so an interrupt during cleanup still runs the later steps.
+            try:
+                try:
+                    # Always restore the old colour's original capacity settings, on success too. Its
+                    # minimum keeps it running after the switch, so that `rollback` has instances to
+                    # go back to: its scaling policy would otherwise scale it in once its queue goes
+                    # quiet. `cleanup` is what scales it down.
+                    if active_original_min is not None and active_original_max is not None:
+                        print(f"\nStep 7: Restoring original capacity settings for {active_asg}")
+                        restore_asg_capacity_protection(active_asg, active_original_min, active_original_max)
+                finally:
+                    if not deployment_succeeded:
+                        if traffic_switch_started:
+                            self._report_failure_after_switch(inactive_color)
+                        else:
+                            rollback_key = original_version_key if version_was_changed else None
+                            self._clean_up_failed_deployment(inactive_asg, inactive_scaled_up, rollback_key)
+            finally:
                 signal.signal(signal.SIGINT, old_sigint)
                 signal.signal(signal.SIGTERM, old_sigterm)
+                self._in_deployment = False
 
-            # Clear deployment state
-            self._deployment_state = {
-                "active_asg": None,
-                "inactive_asg": None,
-                "active_original_min": None,
-                "active_original_max": None,
-                "in_deployment": False,
-                "original_version_key": None,
-                "version_was_changed": False,
-            }
+    def _clean_up_failed_deployment(self, inactive_asg: str, scaled_up: bool, rollback_key: str | None) -> None:
+        """Leave the colour that never received traffic, and the version, as they were before the deployment."""
+        try:
+            if scaled_up:
+                # As `cleanup` does: a minimum of 0 alone leaves the instances that did start
+                # running, and the ASG keeps launching the rest. It would also make the next
+                # `deploy --skip-confirmation` refuse to run until someone ran `cleanup`.
+                print(f"\nCleaning up: Scaling {inactive_asg} to 0 after failed deployment")
+                scale_asg(inactive_asg, 0, set_min_size=True)
+            else:
+                print(f"\nCleaning up: Resetting minimum size of {inactive_asg} to 0 after failed deployment")
+                reset_asg_min_size(inactive_asg, min_size=0)
+        finally:
+            if rollback_key:
+                self._roll_back_version(rollback_key)
+
+    def _roll_back_version(self, original_version_key: str) -> None:
+        print(f"\nRolling back version to {original_version_key}")
+        try:
+            set_current_key(self.cfg, original_version_key)
+            print("✓ Version rolled back successfully")
+        except ClientError as e:
+            LOGGER.error(f"Failed to rollback version: {e}")
+            LOGGER.error(f"You may need to manually set version back to {original_version_key}")
+
+    def _report_failure_after_switch(self, new_color: str) -> None:
+        """Say what is left to do when a deployment stops after traffic began moving.
+
+        Nothing is rolled back: the new colour may be serving, so scaling it down or moving
+        the version pointer back would break the live site rather than undo the deployment.
+        """
+        LOGGER.error(f"\nDeployment stopped after traffic started moving to {new_color}.")
+        LOGGER.error("Nothing has been rolled back. Check which colour is serving, then finish by hand:")
+        LOGGER.error(f"  ce --env {self.env} blue-green status")
+        LOGGER.error(f"  ce --env {self.env} compiler-routing update")
+        LOGGER.error(f"  {router_cache_clear_command(self.env)}")
+        LOGGER.error(f"or go back to the previous colour with: ce --env {self.env} blue-green rollback")
 
     def clear_router_caches(self) -> None:
         """Invalidate the ce-router caches, complaining loudly if any router was missed.

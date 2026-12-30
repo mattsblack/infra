@@ -2,18 +2,37 @@ from __future__ import annotations
 
 import datetime
 import os
-import subprocess
 import sys
 from collections.abc import Callable
 
 import click
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from lib import ami_cleanup
+from lib.admin_run import (
+    LOG_GROUP,
+    AdminRequest,
+    announce,
+    ask_for_approval,
+    caller_name,
+    is_agent,
+    start_command,
+    wait_for_approval,
+    wait_for_command,
+)
 from lib.amazon import ec2_client
 from lib.cli import cli
 from lib.instance import AdminInstance
-from lib.ssh import exec_remote_to_stdout, run_remote_shell
+from lib.ssh import (
+    exec_ssm_to_stdout,
+    find_aws_cli,
+    public_key_for,
+    push_public_key,
+    run_ssm_shell,
+    run_ssm_tmux,
+    ssm_proxy_args,
+    ssm_region_for,
+)
 
 
 @cli.group()
@@ -23,33 +42,162 @@ def admin():
     """
 
 
+def identity_file_option(*flags: str) -> Callable[[Callable], Callable]:
+    """The option for choosing the private key used to reach the admin node, under the given flag names."""
+    return click.option(
+        *flags,
+        "identity_file",
+        envvar="CE_ADMIN_SSH_KEY",
+        show_envvar=True,
+        type=click.Path(exists=True, dir_okay=False),
+        help="Private key to log in with (default: the first key in your ssh agent)",
+    )
+
+
 @admin.command(name="login")
-@click.option("--mosh/--ssh", help="Use mosh to connect")
-def admin_login(mosh: bool):
+@identity_file_option("-i", "--identity-file")
+@click.option(
+    "--tmux/--no-tmux",
+    default=False,
+    envvar="CE_ADMIN_TMUX",
+    show_envvar=True,
+    show_default=True,
+    help="Attach to the node's tmux session, and reconnect to it whenever the connection drops",
+)
+def admin_login(identity_file: str | None, tmux: bool):
     """Log in to the administrative instance."""
-    run_remote_shell(AdminInstance.instance(), use_mosh=mosh)
+    try:
+        # Fail on a missing aws CLI before looking anything up.
+        find_aws_cli()
+        if tmux:
+            sys.exit(run_ssm_tmux(AdminInstance.instance(), identity_file=identity_file))
+        run_ssm_shell(AdminInstance.instance(), identity_file=identity_file)
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
 
 
+# No -i here: click would take it from an unseparated remote command, so `exec grep -i FILE` would lose its
+# arguments instead of being rejected.
 @admin.command(name="exec")
+@identity_file_option("--identity-file")
 @click.argument("command", nargs=-1)
-def admin_exec(command: list[str]):
+def admin_exec(identity_file: str | None, command: list[str]):
     """Execute a command on the admin instance."""
-    exec_remote_to_stdout(AdminInstance.instance(), command)
+    try:
+        find_aws_cli()
+        exec_ssm_to_stdout(AdminInstance.instance(), command, identity_file=identity_file)
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
+
+
+@admin.command(name="run")
+@click.option("--reason", help="Why it is needed, shown on Discord. An AI agent has to give one")
+@click.argument("command")
+def admin_run(reason: str | None, command: str):
+    """Run COMMAND on the admin node without ssh, log it, announce it on Discord, and wait for the result.
+
+    COMMAND is a single quoted argument, run by bash as ubuntu in ~/infra. An AI agent's command only runs once
+    someone has pressed Approve on Discord. See docs/admin_run.md.
+    """
+    try:
+        request = AdminRequest(command, caller_name(), reason)
+        if is_agent(request.who):
+            if not reason:
+                raise ValueError(f"{request.who} has to give a --reason")
+            request_id = ask_for_approval(request)
+            click.echo("Asked on Discord. It runs once someone presses Approve there, within the next hour")
+            click.echo(f"If this is interrupted, carry on with: ce admin run-result --request {request_id}")
+            command_id = wait_for_approval(request_id)
+            click.echo("Approved")
+        else:
+            command_id = start_command(AdminInstance.instance().instance.instance_id, request)
+        click.echo(f"Started {command_id}, logged to {LOG_GROUP}")
+        click.echo(f"If this is interrupted, carry on with: ce admin run-result {command_id}")
+        sys.exit(wait_for_command(command_id))
+    except (BotoCoreError, ClientError, RuntimeError, ValueError) as e:
+        raise click.ClickException(str(e)) from e
+
+
+@admin.command(name="run-result")
+@click.option("--request", is_flag=True, help="ID is a request for approval, not a command")
+@click.argument("id_", metavar="ID")
+def admin_run_result(request: bool, id_: str):
+    """Wait for an earlier `ce admin run` and show its result."""
+    try:
+        sys.exit(wait_for_command(wait_for_approval(id_) if request else id_))
+    except (BotoCoreError, ClientError, RuntimeError, ValueError) as e:
+        raise click.ClickException(str(e)) from e
+
+
+@admin.command(name="log")
+@click.option("--since", default="10m", show_default=True, help="How far back to start, such as 30m, 2h or 1d")
+@click.option("--follow/--no-follow", default=True, show_default=True, help="Keep showing new output until Ctrl-C")
+def admin_log(since: str, follow: bool):
+    """Show the output of `ce admin run` commands, live, and of failed cron jobs.
+
+    This only reads the log. Needs version 2 of the AWS CLI.
+    """
+    try:
+        aws = find_aws_cli()
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
+    args = [aws, "logs", "tail", LOG_GROUP, "--region=us-east-1", "--format=short", f"--since={since}"]
+    if follow:
+        args.append("--follow")
+    os.execvp(aws, args)
+
+
+@admin.command(name="announce-run", hidden=True)
+@click.option("--who", required=True)
+@click.option("--reason")
+@click.option("--exit-code", type=int)
+@click.option("--post", help="The id of the post to edit")
+@click.argument("command")
+def admin_announce_run(
+    who: str,
+    reason: str | None,
+    exit_code: int | None,
+    post: str | None,
+    command: str,
+):
+    """Tell Discord about a command, and print the id of the post.
+
+    `ce admin run` calls this on the admin node, before and after the command.
+    """
+    try:
+        click.echo(announce(AdminRequest(command, who, reason), exit_code, post))
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
+
+
+@admin.command(name="ssh-proxy")
+@identity_file_option("-i", "--identity-file")
+@click.argument("port", default="22")
+def admin_ssh_proxy(identity_file: str | None, port: str):
+    """ssh ProxyCommand to the admin node over Session Manager, for plain ssh and scp.
+
+    Pushes your key with EC2 Instance Connect, then becomes the Session Manager tunnel. In ~/.ssh/config:
+
+    \b
+        Host ce-admin
+            User ubuntu
+            ProxyCommand /path/to/infra/bin/ce admin ssh-proxy %p
+    """
+    try:
+        aws = find_aws_cli()
+        instance = AdminInstance.instance()
+        push_public_key(instance, public_key_for(identity_file))
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
+    proxy = ssm_proxy_args(aws, instance.instance.instance_id, ssm_region_for(instance), os.environ["PATH"], port)
+    # Nothing may go to stdout before this: it is ssh's connection.
+    os.execvp(proxy[0], proxy)
 
 
 @admin.command(name="info")
 def admin_info():
     """Shows address of the admin instance."""
     click.echo(f"Admin instance is at: {AdminInstance.instance().address}")
-
-
-@admin.command(name="gotty")
-def admin_gotty():
-    """Runs gotty on the admin instance to allow external viewers to watch the tmux session."""
-    instance = AdminInstance.instance()
-    port = 5986  # happens to be open in the firewall...
-    click.echo(f"Will be PUBLICLY accessible at: http://{instance.address}:{port}...")
-    exec_remote_to_stdout(instance, ["./gotty", "--port", str(port), "tmux", "attach"])
 
 
 _GONE_ERROR_CODES = {"InvalidAMIID.Unavailable", "InvalidAMIID.NotFound", "InvalidSnapshot.NotFound"}
@@ -164,130 +312,3 @@ def admin_cleanup(dry_run: bool, min_age_days: int):
         click.echo(f"{failures} deletions failed", err=True)
         sys.exit(1)
     click.echo("done")
-
-
-@admin.command(name="mount-efs")
-@click.option("--local-path", default="/efs", help="Local mount point (default: /efs)")
-@click.option("--use-sudo", is_flag=True, help="Use sudo to mount (required for paths outside home directory)")
-def admin_mount_efs(local_path: str, use_sudo: bool):
-    """Mount the admin node's /efs directory locally via sshfs."""
-    instance = AdminInstance.instance()
-    remote_path = "/efs"
-
-    # Check if local mount point exists
-    if not os.path.exists(local_path):
-        click.echo(f"Error: Mount point {local_path} does not exist", err=True)
-        click.echo("Please create it first with:", err=True)
-        click.echo(f"  sudo mkdir {local_path}", err=True)
-        click.echo(f"  sudo chown $USER:$USER {local_path}", err=True)
-        return
-
-    # Check if already mounted
-    try:
-        result = subprocess.run(["mount"], capture_output=True, text=True)
-        if f"{instance.address}:{remote_path}" in result.stdout:
-            click.echo(f"Already mounted at {local_path}")
-            return
-    except RuntimeError:
-        pass
-
-    # Check ownership of the mount point
-    try:
-        stat_info = os.stat(local_path)
-        getuid = getattr(os, "getuid", None)
-        if getuid and stat_info.st_uid != getuid():
-            click.echo(f"Warning: You don't own {local_path}. This may cause mount issues.", err=True)
-            click.echo(f"Current owner UID: {stat_info.st_uid}, your UID: {getuid()}", err=True)
-    except RuntimeError:
-        pass
-
-    # Mount via sshfs (readonly)
-    # Build sshfs options
-    if use_sudo:
-        # When using sudo, tell SSH to use the current user's known_hosts file
-        home_dir = os.path.expanduser("~")
-        known_hosts = f"{home_dir}/.ssh/known_hosts"
-        sshfs_options = (
-            f"ro,"
-            f"reconnect,ServerAliveInterval=120,ServerAliveCountMax=3,"
-            f"StrictHostKeyChecking=accept-new,UserKnownHostsFile={known_hosts},allow_other"
-        )
-    else:
-        sshfs_options = "ro,reconnect,ServerAliveInterval=120,ServerAliveCountMax=3"
-
-    sshfs_cmd = [
-        "sshfs",
-        f"ubuntu@{instance.address}:{remote_path}",
-        local_path,
-        "-o",
-        sshfs_options,
-    ]
-
-    if use_sudo:
-        # Preserve SSH agent socket when using sudo
-        sudo_cmd = ["sudo"]
-        if "SSH_AUTH_SOCK" in os.environ:
-            sudo_cmd.extend(["--preserve-env=SSH_AUTH_SOCK"])
-        sshfs_cmd = sudo_cmd + sshfs_cmd
-
-    click.echo(f"Mounting {instance.address}:{remote_path} to {local_path}...")
-    try:
-        result = subprocess.run(sshfs_cmd, capture_output=True, text=True)
-        if result.returncode == 0:
-            click.echo(f"Successfully mounted EFS at {local_path}")
-            if use_sudo:
-                click.echo(f"Note: Mounted with sudo. To unmount: sudo umount {local_path}")
-        else:
-            raise subprocess.CalledProcessError(result.returncode, sshfs_cmd, result.stdout, result.stderr)
-    except subprocess.CalledProcessError as e:
-        click.echo(f"Failed to mount: {e}", err=True)
-        if e.stderr:
-            click.echo(f"Error: {e.stderr.strip()}", err=True)
-        if not use_sudo and "Permission denied" in (e.stderr or ""):
-            click.echo(
-                "\nPermission denied. When mounting outside your home directory, you need to use sudo.", err=True
-            )
-            click.echo("Try again with:", err=True)
-            click.echo("\n  bin/ce admin mount-efs --use-sudo", err=True)
-    except FileNotFoundError:
-        click.echo("sshfs not found. Please install it first:", err=True)
-        click.echo("  sudo apt-get install sshfs", err=True)
-
-
-@admin.command(name="unmount-efs")
-@click.option("--local-path", default="/efs", help="Local mount point (default: /efs)")
-@click.option("--use-sudo", is_flag=True, help="Use sudo to unmount (if mounted with sudo)")
-def admin_unmount_efs(local_path: str, use_sudo: bool):
-    """Unmount the locally mounted EFS directory."""
-    if not os.path.exists(local_path):
-        click.echo(f"Mount point {local_path} does not exist")
-        return
-
-    # Check if mounted
-    try:
-        result = subprocess.run(["mount"], capture_output=True, text=True)
-        if local_path not in result.stdout:
-            click.echo(f"Not mounted at {local_path}")
-            return
-    except RuntimeError:
-        pass
-
-    # Unmount
-    umount_cmd = ["umount", local_path]
-    if use_sudo:
-        umount_cmd = ["sudo"] + umount_cmd
-
-    try:
-        subprocess.run(umount_cmd, check=True)
-        click.echo(f"Successfully unmounted {local_path}")
-    except subprocess.CalledProcessError:
-        if not use_sudo:
-            # Try fusermount -u as fallback
-            try:
-                subprocess.run(["fusermount", "-u", local_path], check=True)
-                click.echo(f"Successfully unmounted {local_path}")
-            except subprocess.CalledProcessError as e:
-                click.echo(f"Failed to unmount: {e}", err=True)
-                click.echo("If mounted with sudo, try: bin/ce admin unmount-efs --use-sudo", err=True)
-        else:
-            click.echo("Failed to unmount with sudo", err=True)

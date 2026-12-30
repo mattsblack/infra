@@ -47,6 +47,17 @@ apt-get -y install \
     lvm2 rsyslog
 apt-get -y autoremove
 
+# Keep the kernel TLS module out, as setup-common.sh does for the other images (see the note
+# there). This script does not run setup-common.sh, so it needs its own copy.
+echo 'install tls /bin/false' >/etc/modprobe.d/ce-disable-tls.conf
+if command -v update-initramfs >/dev/null; then
+    update-initramfs -u
+fi
+
+# Nothing on this box needs unprivileged user namespaces.
+echo 'kernel.unprivileged_userns_clone=0' >/etc/sysctl.d/99-ce-no-userns.conf
+sysctl -p /etc/sysctl.d/99-ce-no-userns.conf
+
 # Install AWS CLI v2 (system pip is PEP 668-restricted on noble)
 pushd /tmp
 curl -sL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
@@ -76,8 +87,42 @@ echo "/dev/data/datavol       /home/${CE_USER}/.conan_server   ext4   defaults,u
 # 1.66 relaxes the PyYAML pin and installs cleanly. v1 wire protocol is stable
 # across the 1.x series, so 1.66 server <-> 1.59 client is fine. v2 would be a
 # hard break.
-sudo -u ${CE_USER} -H python3 -m venv /home/${CE_USER}/venv
-sudo -u ${CE_USER} -H /home/${CE_USER}/venv/bin/pip install 'conan==1.66.0' gunicorn
+#
+# The venv is root-owned and outside the ce user's home: the server runs as ce, and must not be
+# able to change the code it runs (a file written into its own site-packages is loaded at the
+# next start). /home/ce is ce-owned, so a root-owned venv inside it could still be swapped out.
+CONAN_VENV=/opt/ce-conan-venv
+python3 -m venv "${CONAN_VENV}"
+"${CONAN_VENV}/bin/pip" install 'conan==1.66.0' gunicorn
+chown -R root:root "${CONAN_VENV}"
+chmod -R go-w "${CONAN_VENV}"
+# Fail the bake if the ce user can write anywhere in it, or cannot run it. Both checks run from /
+# because the ce user cannot enter this script's directory yet (/home/ubuntu is opened up below),
+# and gunicorn refuses to start from a directory it cannot enter.
+if (cd / && sudo -u ${CE_USER} find "${CONAN_VENV}" -writable -print -quit) | grep -q .; then
+    echo "conan venv is writable by ${CE_USER}" >&2
+    exit 1
+fi
+(cd / && sudo -u ${CE_USER} "${CONAN_VENV}/bin/gunicorn" --version)
+
+# The server's configuration and plugin directory live here, not on the data volume: the server loads
+# code from the plugin directory and takes its users and permissions from the configuration, so the
+# service user gets to read them and nothing more. start-conan.sh writes server.conf at each start.
+# version.txt is what the server would otherwise try to create on first run.
+CONAN_HOME=/opt/ce-conan-home
+mkdir -p "${CONAN_HOME}/plugins/authenticator" "${CONAN_HOME}/plugins/authorizer"
+echo -n "1.66.0" >"${CONAN_HOME}/version.txt"
+chown -R root:${CE_USER} "${CONAN_HOME}"
+chmod -R u=rwX,g=rX,o= "${CONAN_HOME}"
+# The request-path check the server runs behind (see init/conan_guard.py).
+mkdir -p /opt/ce-conan-guard
+cp "${DIR}/init/conan_guard.py" /opt/ce-conan-guard/
+chown -R root:root /opt/ce-conan-guard
+chmod -R go-w /opt/ce-conan-guard
+if (cd / && sudo -u ${CE_USER} find "${CONAN_HOME}" /opt/ce-conan-guard -writable -print -quit) | grep -q .; then
+    echo "conan configuration or guard is writable by ${CE_USER}" >&2
+    exit 1
+fi
 
 # Make /home/ubuntu world-traversable so the ce user can reach conanproxy and
 # the node binary at runtime. Noble defaults adduser HOME_MODE to 0750; bionic
@@ -147,18 +192,10 @@ FS_IGNORE='^/(dev|proc|sys|run|tmp|snap|boot|cefs|efs|var/lib/(docker|snapd))($|
 cd /home/ubuntu/
 
 mkdir -p /home/ubuntu/.ssh
-mkdir -p /tmp/auth_keys
-aws s3 sync s3://compiler-explorer/authorized_keys /tmp/auth_keys
-cat /tmp/auth_keys/* >>/home/ubuntu/.ssh/authorized_keys
-rm -rf /tmp/auth_keys
+# Only the admin node's key, as in setup-common.sh.
+aws s3 cp s3://compiler-explorer/authorized_keys/admin.key - >>/home/ubuntu/.ssh/authorized_keys
 chown -R ubuntu /home/ubuntu/.ssh
 
-
-# Install private and public keys
-aws ssm get-parameter --name /admin/ce_private_key | jq -r .Parameter.Value >/home/ubuntu/.ssh/id_rsa
-
-chmod 600 /home/ubuntu/.ssh/id_rsa
-aws s3 cp s3://compiler-explorer/authorized_keys/admin.key /home/ubuntu/.ssh/id_rsa.pub
 chown -R ubuntu:ubuntu /home/ubuntu/.ssh
 chown -R ubuntu:ubuntu /home/ubuntu/infra
 

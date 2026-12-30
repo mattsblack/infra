@@ -47,9 +47,6 @@ class CERouterInstance:
 
     def __init__(self, instance):
         self.instance = instance
-        self.elb_health = "unknown"
-        self.service_status = {"SubState": "unknown"}
-        self.running_version = "ce-router"
 
     def __str__(self):
         return f"{self.instance.id}@{self.instance.private_ip_address}"
@@ -201,12 +198,13 @@ def _find_or_create_ce_router_rules(alb_client, listener_arn: str, target_groups
 
 
 def compilation_path_patterns(env: str) -> list[str]:
-    """Path patterns for the compilation endpoints CE Router overrides."""
+    """Path patterns for the compilation endpoints CE Router overrides, and its job polls."""
     prefix = "" if env == "prod" else f"/{env}"
     return [
         f"{prefix}/api/compiler/*/compile",
         f"{prefix}/api/compiler/*/cmake",
         f"{prefix}/api/compiler/*/build/*",
+        f"{prefix}/api/job/*",
     ]
 
 
@@ -510,7 +508,7 @@ def exec_all(cfg: Config, remote_cmd: Sequence[str]):
     Examples:
         ce ce-router exec_all uptime
         ce ce-router exec_all sudo systemctl status ce-router
-        ce ce-router exec_all curl -f http://localhost:10240/healthcheck
+        ce ce-router exec_all curl -f http://localhost/healthcheck
     """
     instances = _get_ce_router_instances(cfg)
 
@@ -811,43 +809,23 @@ def ce_router_scale(cfg: Config, desired_capacity: int, skip_confirmation: bool)
 @click.pass_obj
 def ce_router_login(cfg: Config, instance_id: str | None) -> None:
     """SSH into a CE Router instance."""
-    asg_name = f"ce-router-{cfg.env.name.lower()}"
+    instances = _get_ce_router_instances(cfg)
+    if not instances:
+        print(f"No CE Router instances found for environment {cfg.env.name}")
+        return
 
-    try:
-        # Get instances from ASG
-        response = as_client.describe_auto_scaling_groups(AutoScalingGroupNames=[asg_name])
-
-        if not response["AutoScalingGroups"]:
-            print(f"ASG '{asg_name}' not found")
+    if instance_id:
+        instances = [instance for instance in instances if instance.instance.id == instance_id]
+        if not instances:
+            print(f"Instance {instance_id} not found in CE Router ASG")
             return
+        instance = instances[0]
+    else:
+        instance = instances[0]
+        print(f"Logging into instance {instance.instance.id} (first available)")
 
-        asg = response["AutoScalingGroups"][0]
-        instance_ids = [instance["InstanceId"] for instance in asg["Instances"]]
-
-        if not instance_ids:
-            print("No instances found in CE Router ASG")
-            return
-
-        # Select instance to login to
-        if instance_id:
-            if instance_id not in instance_ids:
-                print(f"Instance {instance_id} not found in CE Router ASG")
-                return
-            target_instance_id = instance_id
-        else:
-            # Use first available instance
-            target_instance_id = instance_ids[0]
-            print(f"Logging into instance {target_instance_id} (first available)")
-
-        # Get instance details
-        ec2_response = ec2_client.describe_instances(InstanceIds=[target_instance_id])
-        instance = ec2_response["Reservations"][0]["Instances"][0]
-
-        print(f"Connecting to CE Router instance {target_instance_id}...")
-        run_remote_shell(instance)
-
-    except ClientError as e:
-        print(f"Error logging into CE Router instance: {e}")
+    print(f"Connecting to CE Router instance {instance.instance.id}...")
+    run_remote_shell(instance)
 
 
 @ce_router.command(name="restart")
@@ -864,10 +842,15 @@ def ce_router_restart(cfg: Config, skip_confirmation: bool) -> None:
 
     if not instances:
         click.echo(f"No CE Router instances found for environment {cfg.env.name}")
-        return
+        sys.exit(1)
 
     if not skip_confirmation and not are_you_sure(f"restart CE Router service on all {len(instances)} instances", cfg):
         return
+
+    latest = latest_ce_router_release()
+    if latest is None:
+        click.echo("Could not look up the latest ce-router release, so not restarting")
+        sys.exit(1)
 
     click.echo(f"Restarting CE Router service on {len(instances)} instances...")
     exec_remote_all(instances, ["sudo", "systemctl", "restart", "ce-router"])
@@ -876,13 +859,17 @@ def ce_router_restart(cfg: Config, skip_confirmation: bool) -> None:
     # so reading it before the router is healthy again reports the version it replaced.
     click.echo("")
     click.echo("Waiting for routers to install the latest release and report healthy...")
-    latest = latest_ce_router_release()
+    failed = False
     for instance in instances:
         health = _wait_for_healthcheck(instance, RESTART_HEALTH_TIMEOUT_SECONDS)
-        installed = exec_remote(instance, ["cat", VERSION_FILE], ignore_errors=True)
+        installed = exec_remote(instance, ["cat", VERSION_FILE], ignore_errors=True).strip()
         health_summary = format_healthcheck(health)
-        version_summary = format_installed_version(installed.strip() if installed else None, latest)
+        version_summary = format_installed_version(installed, latest)
         click.echo(f"  {instance}: {health_summary}, version {version_summary}")
+        if not is_healthy(health) or installed != latest:
+            failed = True
+    if failed:
+        sys.exit(1)
 
 
 def latest_ce_router_release() -> str | None:
@@ -895,12 +882,10 @@ def latest_ce_router_release() -> str | None:
         return None
 
 
-def format_installed_version(installed: str | None, latest: str | None) -> str:
+def format_installed_version(installed: str, latest: str) -> str:
     """Flag a router that did not end up on the latest release after a restart."""
     if not installed:
         return "unknown"
-    if latest is None:
-        return f"{installed} (could not check the latest release)"
     if installed != latest:
         # install_ce_router keeps the old release when the download fails, and says nothing.
         return f"{installed} ⚠️  latest release is {latest}, the install may have failed"
@@ -912,7 +897,8 @@ def is_healthy(response: str) -> bool:
         payload = json.loads(response)
     except json.JSONDecodeError:
         return False
-    return isinstance(payload, dict) and payload.get("status") == "healthy"
+    # A router whose websocket is still connecting says it is healthy, but can't return any results yet.
+    return isinstance(payload, dict) and payload.get("status") == "healthy" and payload.get("websocket") == "connected"
 
 
 def _fetch_healthcheck(instance: CERouterInstance) -> str:

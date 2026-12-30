@@ -21,8 +21,9 @@ it as `--prediscovered`, so instances skip running every compiler themselves. It
 without it Compiler Explorer discovers as it always did, just more slowly.
 
 One run serves both winprod and winstaging. They share a compiler share, and their properties
-differ only in `httpRoot`, `motdUrl` and `sentryEnvironment`, so discovery runs as `--env
-winprod` and is uploaded to whichever environment is asked for.
+differ only in per-environment settings such as `httpRoot`, `motdUrl`, `sentryEnvironment` and the compilation
+queue, none of which affect the compilers found, so discovery runs as `--env winprod` and is uploaded to
+whichever environment is asked for.
 
 Windows instances are reachable over ssh as `Administrator` (see Bootstrapping), which is what
 the runner commands use.
@@ -31,7 +32,7 @@ the runner commands use.
 
 The CMake the site runs is a `ce_install` installable on the compiler share: `tools/cmake` in
 `bin/yaml/windows.yaml`, installed as `Z:\compilers\cmake-v*`. CE's
-`compiler-explorer.amazonwin.properties` names it as `cmake=Z:/compilers/cmake-v4.1.2/bin/cmake.exe`. It
+`compiler-explorer.amazonwin.properties` names it as `cmake=Z:/compilers/cmake-v4.4.2/bin/cmake.exe`. It
 has to live on `Z:`: CMake's Ninja generator runs MSVC links through `cmd.exe`, and inside cewrapper's
 AppContainer `cmd.exe` can't resolve paths on `C:` because the `C:\` root has no ACE for application
 packages. To change it, add the new version to the YAML, install it on the share, then update the
@@ -101,11 +102,11 @@ Using a service that runs under the user `NETWORK-SERVICE`
    installs survive a reboot and block DNS, so without it github is unreachable on every boot
    after the first and none of the steps below ever run again.
 2. Runs `init/start.ps1`
-   - Installs the authorized keys from `s3://compiler-explorer/authorized_keys` and starts sshd,
+   - Installs the admin node's key (`s3://compiler-explorer/authorized_keys/admin.key`) and starts sshd,
      first, so an instance that fails later is still reachable
    - Sets up Grafana Agent
    - Downloads the CE built code, and its discovery json if one exists
-   - Sets up firewall to disallow most things except for allowed hosts, nginx and node
+   - Sets up firewall to disallow most things except for allowed hosts and node
    - Creates a new user `ce` with a randomly generated password
    - Adds new service to run `init/run.ps1` (manually once right now) under the `ce` user
 3. Runs `init/run.ps1`

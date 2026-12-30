@@ -1,26 +1,56 @@
 import {ApiGatewayManagementApiClient, PostToConnectionCommand} from '@aws-sdk/client-apigatewaymanagementapi';
 import {EventsConnections} from './events-connections.js';
 
-async function send_message(apiGwClient, connectionId, postData) {
-    try {
-        const postToConnectionCommand = new PostToConnectionCommand({
-            ConnectionId: connectionId,
-            Data: postData,
-        });
-        await apiGwClient.send(postToConnectionCommand);
+// API Gateway sometimes answers 410 for a connection that is still open and goes on using it, so a 410 is not proof of
+// a disconnect. A message that gets one is tried once more after this delay. Subscriptions are never removed on a 410:
+// $disconnect removes them when the connection really closes, and they expire anyway.
+const GONE_RETRY_DELAY_MS = 200;
 
-        return true;
-    } catch (e) {
-        // eslint-disable-next-line no-console
-        console.error(e);
+// Looking up the events API's hostname can fail for a few seconds at a time. Nothing has been sent at that point, so
+// the post can safely be repeated. These delays add up to less than the 5 seconds ce-router waits for a subscription.
+const LOOKUP_RETRY_DELAYS_MS = [250, 500, 1000, 2000];
 
-        if (e.$metadata?.httpStatusCode === 410 || e.statusCode === 410) {
-            await EventsConnections.remove(connectionId);
-            return false;
-        } else {
-            throw e;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function post_retrying_lookups(apiGwClient, connectionId, postData) {
+    for (const delay of LOOKUP_RETRY_DELAYS_MS) {
+        try {
+            return await apiGwClient.send(new PostToConnectionCommand({ConnectionId: connectionId, Data: postData}));
+        } catch (e) {
+            if (e.syscall !== 'getaddrinfo') throw e;
+            // eslint-disable-next-line no-console
+            console.warn(`PostToConnection to ${connectionId} failed (${e.message}), retrying in ${delay}ms`);
+            await sleep(delay);
         }
     }
+    return apiGwClient.send(new PostToConnectionCommand({ConnectionId: connectionId, Data: postData}));
+}
+
+// Returns false on a 410, and throws any other error.
+async function post_to_connection(apiGwClient, connectionId, postData) {
+    try {
+        await post_retrying_lookups(apiGwClient, connectionId, postData);
+        return true;
+    } catch (e) {
+        if (e.$metadata?.httpStatusCode === 410 || e.statusCode === 410) {
+            // eslint-disable-next-line no-console
+            console.warn(`PostToConnection to ${connectionId} got a 410 (GoneException)`);
+            return false;
+        }
+        // eslint-disable-next-line no-console
+        console.error(e);
+        throw e;
+    }
+}
+
+async function send_message(apiGwClient, connectionId, postData) {
+    if (await post_to_connection(apiGwClient, connectionId, postData)) return true;
+
+    await sleep(GONE_RETRY_DELAY_MS);
+    const delivered = await post_to_connection(apiGwClient, connectionId, postData);
+    // eslint-disable-next-line no-console
+    console.info(`Retry after a 410 to ${connectionId} ${delivered ? 'succeeded' : 'got another 410'}`);
+    return delivered;
 }
 
 async function relay_request(apiGwClient, guid, data, rawData = null) {
@@ -81,21 +111,31 @@ async function handle_ack_message(apiGwClient, connectionId, guid) {
     }
 }
 
+async function subscribe(connectionId, subscription) {
+    // eslint-disable-next-line no-console
+    console.info(`Processing subscription for ${subscription} on connection ${connectionId}`);
+
+    try {
+        await EventsConnections.update(connectionId, subscription);
+        // eslint-disable-next-line no-console
+        console.info(`Successfully subscribed ${connectionId} to ${subscription}`);
+    } catch (error) {
+        // eslint-disable-next-line no-console
+        console.error(`Failed to subscribe ${connectionId} to ${subscription}:`, error);
+        throw error;
+    }
+}
+
 async function handle_text_message(apiGwClient, connectionId, message) {
     if (message.startsWith('subscribe: ')) {
-        const subscription = message.substring(11);
-        // eslint-disable-next-line no-console
-        console.info(`Processing subscription for ${subscription} on connection ${connectionId}`);
-
-        try {
-            await EventsConnections.update(connectionId, subscription);
-            // eslint-disable-next-line no-console
-            console.info(`Successfully subscribed ${connectionId} to ${subscription}`);
-        } catch (error) {
-            // eslint-disable-next-line no-console
-            console.error(`Failed to subscribe ${connectionId} to ${subscription}:`, error);
-            throw error;
-        }
+        await subscribe(connectionId, message.substring(11));
+    } else if (message.startsWith('subscribe-with-ack: ')) {
+        // A requester that asks for the acknowledgement waits for it before queueing its job, so the subscription
+        // is stored before the worker can answer. Plain "subscribe: " gets no reply, because older requesters take
+        // any frame they receive to be their result.
+        const subscription = message.substring(20);
+        await subscribe(connectionId, subscription);
+        await send_message(apiGwClient, connectionId, `subscribed: ${subscription}`);
     } else if (message.startsWith('unsubscribe: ')) {
         const subscription = message.substring(13); // Currently unused, kept for future use
         await EventsConnections.unsubscribe(connectionId, subscription);

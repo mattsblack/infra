@@ -86,6 +86,32 @@ locale-gen
 
 apt-get autoremove --purge -y
 
+# Crashes inside a jail must not start a helper process on the host, which runs outside the jail's
+# limits. apport installs a piped core_pattern at boot; ubuntu-server depends on apport, so mask it
+# rather than purge it, and pin a plain core_pattern. init/start.sh checks this at start-up.
+systemctl mask --now apport.service
+echo 'kernel.core_pattern=core' >/etc/sysctl.d/99-ce-core-pattern.conf
+sysctl -p /etc/sysctl.d/99-ce-core-pattern.conf
+
+# Keep unprivileged users, and so everything inside nsjail, from opening performance counters:
+# perf_event_open is a large kernel attack surface, and counters are a side channel. 4 is Ubuntu's
+# default; pin it so that does not rest on the distro.
+# init/start.sh checks this at start-up.
+echo 'kernel.perf_event_paranoid=4' >/etc/sysctl.d/99-ce-perf-paranoid.conf
+sysctl -p /etc/sysctl.d/99-ce-perf-paranoid.conf
+
+# Keep the kernel TLS module out. Nothing here uses it, but Ubuntu loads it at boot and any process,
+# including one inside nsjail, can then attach it to a socket: kernel attack surface for no benefit
+# (CVE-2026-145930). `install` rather than `blacklist`, as the module is also pulled in as a
+# dependency (of bonding, for one), which `blacklist` does not stop. The file is copied into the
+# initramfs too, in case the module is loaded from there.
+# init/start.sh checks this at start-up.
+echo 'install tls /bin/false' >/etc/modprobe.d/ce-disable-tls.conf
+if command -v update-initramfs >/dev/null; then
+    update-initramfs -u
+fi
+modprobe -r bonding tls 2>/dev/null || true
+
 # This returns amd64 or arm64
 ARCH=$(dpkg --print-architecture)
 
@@ -162,45 +188,6 @@ if \$programname == 'rsyslogd' and (\$msg contains 'write error' or \$msg contai
 *.*          @${LOG_DEST_HOST}:${LOG_DEST_PORT}
 RSYSLOG_EOF
 service rsyslog restart
-pushd /tmp
-
-if [ "$ARCH" == 'amd64' ]; then
-  curl -sL 'https://github.com/papertrail/remote_syslog2/releases/download/v0.21/remote_syslog_linux_amd64.tar.gz' | tar zxf -
-else
-  curl -sL 'https://github.com/papertrail/remote_syslog2/releases/download/v0.21/remote_syslog_linux_arm64.tar.gz' | tar zxf -
-fi
-
-cp remote_syslog/remote_syslog /usr/local/bin/
-popd
-
-cat >/etc/log_files.yml <<EOF
-files:
-    - /var/log/nginx/*.err
-exclude_patterns:
-    - smbd_calculate_access_mask_fsp
-destination:
-    host: ${LOG_DEST_HOST}
-    port: ${LOG_DEST_PORT}
-    protocol: tls
-EOF
-
-cat >/lib/systemd/system/remote-syslog.service <<EOF
-[Unit]
-Description=remote_syslog2
-Documentation=https://github.com/papertrail/remote_syslog2
-After=network-online.target
-
-[Service]
-ExecStartPre=/usr/bin/test -e /etc/log_files.yml
-ExecStart=/usr/local/bin/remote_syslog -D
-Restart=always
-User=root
-Group=root
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl enable remote-syslog
 
 cp /infra/init/log-instance-id.service /lib/systemd/system/log-instance-id.service
 systemctl enable log-instance-id
@@ -218,28 +205,31 @@ if [ "${SKIP_NFS_SETUP:-}" != "1" ]; then
   fi
 fi
 
-# Configure email
-SMTP_PASS=$(aws ssm get-parameter --name /admin/smtp_pass | jq -r .Parameter.Value)
-cat >/etc/ssmtp/ssmtp.conf <<EOF
+# Configure email. Machines that run user code or face the internet set SKIP_MAIL_SETUP=1:
+# nothing on them sends mail, and the credential would be readable by anyone who got root.
+if [ "${SKIP_MAIL_SETUP:-}" != "1" ]; then
+  SMTP_PASS=$(aws ssm get-parameter --name /admin/smtp_pass | jq -r .Parameter.Value)
+  cat >/etc/ssmtp/ssmtp.conf <<EOF
 root=postmaster
 mailhub=email-smtp.us-east-1.amazonaws.com
 hostname=compiler-explorer.com
 FromLineOverride=NO
-AuthUser=AKIAJZWPG4D3SSK45LJA
+AuthUser=AKIAQYRXXUUN2TTPLYVM
 AuthPass=${SMTP_PASS}
 UseTLS=YES
 UseSTARTTLS=YES
 EOF
-cat >/etc/ssmtp/revaliases <<EOF
+  cat >/etc/ssmtp/revaliases <<EOF
 ubuntu:admin@compiler-explorer.com:email-smtp.us-east-1.amazonaws.com
 EOF
+  chmod 640 /etc/ssmtp/*
+fi
 
 if [ "${INSTALL_TYPE}" = "ci" ]; then
   chfn -f 'Compiler Explorer Admin' ubuntu
 else
   chfn -f 'Compiler Explorer Build Agent' ubuntu
 fi
-chmod 640 /etc/ssmtp/*
 
 # Skip mount if NFS was skipped
 if [ "${SKIP_NFS_SETUP:-}" != "1" ]; then
@@ -249,10 +239,11 @@ fi
 cd /home/ubuntu/
 
 mkdir -p /home/ubuntu/.ssh
-mkdir -p /tmp/auth_keys
-aws s3 sync s3://compiler-explorer/authorized_keys /tmp/auth_keys
-cat /tmp/auth_keys/* >>/home/ubuntu/.ssh/authorized_keys
-rm -rf /tmp/auth_keys
+# Only the admin node's key, and not on the admin node itself: people reach machines through the admin node,
+# where `ce admin login` pushes their key per connection with EC2 Instance Connect.
+if [ "${INSTALL_TYPE}" != "admin" ]; then
+  aws s3 cp s3://compiler-explorer/authorized_keys/admin.key - >>/home/ubuntu/.ssh/authorized_keys
+fi
 chown -R ubuntu /home/ubuntu/.ssh
 
 setup_cefs() {
@@ -267,15 +258,12 @@ EOF
     # To save us having to install `uv` etc in our packer stages we duplicate
     # the setup here.
     mkdir /cefs
-    echo "* -fstype=autofs program:/etc/auto.cefs.sub" > /etc/auto.cefs
-    cat > /etc/auto.cefs.sub << 'EOF'
-#!/bin/bash
-key="$1"
-subdir="${key:0:2}"
-echo "-fstype=squashfs,loop,nosuid,nodev,ro :/efs/cefs-images/${subdir}/${key}.sqfs"
-EOF
-    chmod +x /etc/auto.cefs.sub
-    echo "/cefs /etc/auto.cefs --negative-timeout 1" > /etc/auto.master.d/cefs.autofs
+    # One line per two-hex-digit prefix, never a `*` wildcard: see FIRST_LEVEL_PREFIXES in
+    # bin/lib/cefs/autofs.py for why. autofs_test.py checks this matches make_first_level_map.
+    printf '%s -fstype=autofs program:/etc/auto.cefs.sub\n' {{0..9},{a..f}}{{0..9},{a..f}} > /etc/auto.cefs
+    # init/start.sh compares the installed script against this file at start-up.
+    install -o root -g root -m 755 /infra/init/auto.cefs.sub /etc/auto.cefs.sub
+    echo "/cefs /etc/auto.cefs" > /etc/auto.master.d/cefs.autofs
     service autofs restart
 }
 

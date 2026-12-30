@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import functools
 import glob
 import itertools
 import json
 import os
+import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,20 +17,20 @@ import time
 import urllib.parse
 from collections import defaultdict
 from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from enum import Enum, unique
 from logging import Logger
 from pathlib import Path
 from typing import Any, TextIO, TypedDict
 
-import botocore
 import requests
-from urllib3.exceptions import ProtocolError
 
 from lib.amazon import get_ssm_param
 from lib.amazon_properties import get_properties_compilers_and_libraries, get_specific_library_version_details
+from lib.aws_sign_in import SIGNED_OUT_ERRORS
 from lib.binary_info import BinaryInfo
 from lib.installation_context import FetchFailure, PostFailure
-from lib.library_build_config import LibraryBuildConfig
+from lib.library_build_config import MAKE_BUILD_TYPE_FLAGS, LibraryBuildConfig
 from lib.library_build_history import LibraryBuildHistory
 from lib.library_platform import LibraryPlatform
 from lib.staging import StagingDir
@@ -76,17 +79,111 @@ disable_compiler_ids = [
     "icc202180",
     "icc202190",
     "icc2021100",
+    "g127",
+    # ftlc can't link prebuilt libraries
+    "ftlc0424",
 ]
 
 _propsandlibs: dict[str, Any] = defaultdict(lambda: [])
-_supports_x86: dict[str, Any] = defaultdict(lambda: [])
 _compiler_support_output: dict[str, Any] = defaultdict(lambda: [])
+_can_link: dict[str, bool] = {}
 
 GITCOMMITHASH_RE = re.compile(r"^(\w*)\s.*")
+COMMIT_HASH_RE = re.compile(r"[0-9a-f]{7,40}")
+
+# A failure recorded against an older commit of the library still counts until the commit it failed on is this
+# much older than the current one. See failed_on_recent_commit.
+FAILURE_RETRY_INTERVAL_SECONDS = 7 * 24 * 60 * 60
 
 
-def _quote(string: str) -> str:
-    return f'"{string}"'
+def x86_32_arch_flag(compiler_type: str | None) -> str:
+    """Flags selecting a 32-bit x86 target for a library build.
+
+    gcc is pinned to i686 rather than its i386 default: i386 has no inline atomics, so every std::atomic access
+    becomes a call to libatomic (__atomic_fetch_add_4 and friends). A static library built that way cannot be
+    linked without an extra -latomic, which users linking against the package do not pass. i686 has inline 4 and
+    8 byte atomics (cmpxchg8b), and unlike i586 it accepts -fcf-protection, which some libraries (oneTBB) add.
+    """
+    if compiler_type in ("clang", "win32-mingw-clang"):
+        return "-m32"
+    if not compiler_type or compiler_type in ("gcc", "win32-mingw-gcc"):
+        return "-march=i686 -m32"
+    return ""
+
+
+@functools.cache
+def host_multiarch() -> str:
+    """The build host's Debian multiarch tuple (e.g. x86_64-linux-gnu), found the way CE's compilation-env.ts does."""
+    try:
+        return subprocess.check_output(["gcc", "-print-multiarch"], stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def cmake_system_name(target: str, host_cpu: str) -> str:
+    """The CMAKE_SYSTEM_NAME for a build for `target`, or "" when it targets the host's processor.
+
+    Without CMAKE_SYSTEM_NAME, CMake doesn't treat a build as a cross build and replaces the
+    CMAKE_SYSTEM_PROCESSOR we pass with the host's, so libraries configure themselves for x86_64.
+    """
+    if target.split("-", maxsplit=1)[0] == host_cpu:
+        return ""
+    return "Linux" if "-linux" in target else "Generic"
+
+
+def compiler_sysroot(exe: str) -> str:
+    """The sysroot `exe` was configured with, or "" when it has none (bare metal) or can't say (clang)."""
+    try:
+        output = subprocess.check_output([exe, "-print-sysroot"], stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+    return os.path.normpath(output) if output and os.path.isdir(output) else ""
+
+
+def cmake_find_root_args(target_root: str, build_dirs: list[str], cmake_args: list[str]) -> str:
+    """CMake arguments that confine a cross build's find_* calls to `target_root`.
+
+    Without them, find_package(CURL) and friends find the build host's packages, and their include
+    directories put the host's glibc headers in front of the target's. In ONLY mode CMake re-roots every
+    search path under each root, except paths already inside one, so the build's own directories and
+    every absolute path a library's extra_cmake_arg names (e.g. -DZLIB_ROOT=/tmp/zlib) are roots too.
+    Programs (pkg-config, python, ...) still come from the host.
+    """
+    roots = [target_root, *build_dirs]
+    for arg in cmake_args:
+        roots += re.findall(r'(?<=[=;])(/[^\s";]+)', arg)
+    root_path = ";".join(dict.fromkeys(roots))
+    return (
+        f' "-DCMAKE_FIND_ROOT_PATH={root_path}" "-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER"'
+        ' "-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY" "-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY"'
+        ' "-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY"'
+    )
+
+
+def pkg_config_env(target_root: str) -> dict[str, str]:
+    """Environment that points pkg-config at `target_root`'s .pc files instead of the build host's."""
+    return {
+        "PKG_CONFIG_LIBDIR": f"{target_root}/usr/lib/pkgconfig:{target_root}/usr/share/pkgconfig",
+        "PKG_CONFIG_SYSROOT_DIR": target_root,
+    }
+
+
+def multiarch_env(compiler_props: dict[str, Any], multiarch: str) -> dict[str, str]:
+    """Environment for a compiler marked `needsMulti=true`, matching what CE sets when it compiles with it.
+
+    CE treats a missing needsMulti as true, but the C and C++ properties default it to false, so only the
+    compilers that set it explicitly get this. Other languages' builders don't use this.
+
+    Some gcc builds (the gcc_ld-fix 6.3, 7.1 and 7.2) don't search the multiarch directories, so without this
+    they can't find crt1.o and the system headers, and CMake's compiler check fails.
+    """
+    if compiler_props.get("needsMulti") != "true" or not multiarch:
+        return {}
+    return {
+        "LIBRARY_PATH": f"/usr/lib/{multiarch}",
+        "C_INCLUDE_PATH": f"/usr/include/{multiarch}",
+        "CPLUS_INCLUDE_PATH": f"/usr/include/{multiarch}",
+    }
 
 
 class ConanSearchEntry(TypedDict, total=False):
@@ -243,12 +340,14 @@ def match_failed_build(
     records: FailedBuilds,
     build_params: dict[str, Any],
     current_commit_hash: str | None,
+    still_failing: Callable[[str], bool] | None = None,
 ) -> bool:
     """Return True iff some record matches build_params on the discriminator columns.
 
     Discriminators: compiler, compiler_version, arch, libcxx, flagcollection. When
-    `current_commit_hash` is given, the record's commithash must match too -- a failure
-    against a different commit is treated as stale so the next build can retry.
+    `current_commit_hash` is given, the record's commithash must match too, or
+    `still_failing` must accept the record's commithash; otherwise the failure is
+    treated as stale so the next build can retry.
     """
     target_compiler = build_params.get("compiler", "")
     target_version = build_params.get("compiler_version", "")
@@ -266,8 +365,50 @@ def match_failed_build(
         ):
             if current_commit_hash is None:
                 return True
-            return r.get("commithash", "") == current_commit_hash
+            failed_commit_hash = r.get("commithash") or ""
+            if failed_commit_hash == current_commit_hash:
+                return True
+            return still_failing is not None and still_failing(failed_commit_hash)
     return False
+
+
+def git_commit_time(sourcefolder: str, commit_hash: str) -> int | None:
+    """Return the committer time of `commit_hash` in the git checkout at `sourcefolder`.
+
+    Returns None if `commit_hash` is not a commit hash, or the checkout doesn't know it.
+    """
+    if not COMMIT_HASH_RE.fullmatch(commit_hash):
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", sourcefolder, "show", "-s", "--format=%ct", f"{commit_hash}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0 or not result.stdout.strip().isdigit():
+        return None
+    return int(result.stdout.strip())
+
+
+def failed_on_recent_commit(sourcefolder: str, current_commit_hash: str, failed_commit_hash: str) -> bool:
+    """Return True if a failure recorded against `failed_commit_hash` should still stop a build of `current_commit_hash`.
+
+    Nightly libraries get a new commit most days, so a failure that only counted for its own commit
+    was retried every night, even for compilers that can never build the library. Instead a failure
+    holds until the commit it failed on is FAILURE_RETRY_INTERVAL_SECONDS older than the current one,
+    so each failing combination is retried about once a week, or at the next commit if the library
+    changes less often than that. Both commits are looked up in git, which also matches one commit
+    abbreviated to different lengths. A commit git doesn't know (or a version that isn't a git
+    checkout) never matches, so the build is retried as before.
+    """
+    current_time = git_commit_time(sourcefolder, current_commit_hash)
+    failed_time = git_commit_time(sourcefolder, failed_commit_hash)
+    if current_time is None or failed_time is None:
+        return False
+    return current_time - failed_time < FAILURE_RETRY_INTERVAL_SECONDS
 
 
 type AnnotationsBulk = dict[str, dict[str, Any]]
@@ -325,6 +466,10 @@ def fetch_all_annotations(
     return out
 
 
+# A connection dropped before the response, and one dropped partway through it
+_DROPPED_CONNECTION = (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
+
+
 def resil_get(
     http_session: requests.Session,
     url: str,
@@ -332,19 +477,15 @@ def resil_get(
     stream: bool,
     timeout: int,
     headers: dict[str, str] | None = None,
-) -> requests.Response | None:
-    """GET with 3 retries on urllib3 ProtocolError (TCP-level transient errors), 1s between attempts."""
-    request: requests.Response | None = None
-    retries = 3
+) -> requests.Response:
+    """Try a GET up to three times if the connection fails, raising the last error if they all fail."""
     actual_headers = headers if headers is not None else {"Content-Type": "application/json"}
-    while retries > 0:
+    for _ in range(2):
         try:
-            request = http_session.get(url, stream=stream, headers=actual_headers, timeout=timeout)
-            retries = 0
-        except ProtocolError:
-            retries -= 1
+            return http_session.get(url, stream=stream, headers=actual_headers, timeout=timeout)
+        except _DROPPED_CONNECTION:
             time.sleep(1)
-    return request
+    return http_session.get(url, stream=stream, headers=actual_headers, timeout=timeout)
 
 
 def resil_post(
@@ -352,24 +493,17 @@ def resil_post(
     url: str,
     json_data: str,
     headers: dict[str, str] | None = None,
-) -> requests.Response | dict[str, Any]:
-    """POST with 3 retries on urllib3 ProtocolError. Returns a Response, or a {ok: False, text: ...} dict on full failure."""
-    request: requests.Response | None = None
-    retries = 3
-    last_error: str | Exception = ""
+) -> requests.Response:
+    """Try a POST up to three times, preserving the last transport error."""
     actual_headers = headers if headers is not None else {"Content-Type": "application/json"}
-    while retries > 0:
+    for attempt in range(3):
         try:
-            request = http_session.post(url, data=json_data, headers=actual_headers, timeout=_TIMEOUT)
-            retries = 0
-        except ProtocolError as e:
-            last_error = e
-            retries -= 1
-            time.sleep(1)
-
-    if request is None:
-        return {"ok": False, "text": str(last_error)}
-    return request
+            return http_session.post(url, data=json_data, headers=actual_headers, timeout=_TIMEOUT)
+        except _DROPPED_CONNECTION as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(1)
+    raise PostFailure(f"Post failure for {url}: {last_error}") from last_error
 
 
 def build_target_settings(buildparams: dict[str, Any]) -> dict[str, str]:
@@ -391,6 +525,11 @@ def build_target_settings(buildparams: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def conan_settings_args(buildparams: dict[str, Any]) -> str:
+    """The `-s name=value` arguments for `conan export-pkg`, from the same settings that get_conan_hash matches on."""
+    return " ".join(f"-s {name}={value}" for name, value in build_target_settings(buildparams).items())
+
+
 @unique
 class BuildStatus(Enum):
     Ok = 0
@@ -399,9 +538,21 @@ class BuildStatus(Enum):
     TimedOut = 3
 
 
-build_timeout = 1200
-
 conanserver_url = "https://conan.compiler-explorer.com"
+# The conan proxy rejects request bodies over 10 MB, which would lose the whole build result, so each log file
+# sent with a result is cut to its tail, where the errors are.
+build_log_max_bytes = 256 * 1024
+
+
+def read_log_tail(path: str, max_bytes: int) -> str:
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        if size <= max_bytes:
+            f.seek(0)
+            return f.read().decode("utf-8", "replace")
+        f.seek(size - max_bytes)
+        tail = f.read().decode("utf-8", "replace")
+    return f"[{path}: first {size - max_bytes} bytes cut]\n{tail}"
 
 
 def is_nvhpc_compiler(exe: str) -> bool:
@@ -414,6 +565,48 @@ def is_clang_variant(compiler_type: str) -> bool:
     return compiler_type in ("clang", "win32-mingw-clang") or compiler_type.startswith("clang-")
 
 
+def ld_library_path(compiler_props: dict[str, Any]) -> str:
+    """The LD_LIBRARY_PATH that CE's `ldPath` property asks for."""
+    return compiler_props["ldPath"].replace("${exePath}", os.path.dirname(compiler_props["exe"])).replace("|", ":")
+
+
+@dataclass(frozen=True)
+class CompilerBuild:
+    """One build of a library: a compiler, and what to build with it. An empty setting is the compiler's default."""
+
+    compiler: str
+    compiler_type: str
+    props: dict[str, Any]
+    toolchain: str
+    buildtype: str
+    arch: str
+    stdver: str = ""
+    stdlib: str = ""
+
+    def __str__(self) -> str:
+        return ",".join([self.compiler, self.toolchain, self.buildtype, self.arch, self.stdver, self.stdlib])
+
+    @property
+    def exe(self) -> str:
+        return self.props["exe"]
+
+    @property
+    def options(self) -> str:
+        return self.props["options"]
+
+    @property
+    def is_msvc(self) -> bool:
+        return self.compiler_type == "win32-vc"
+
+    @property
+    def compiler_type_or_gcc(self) -> str:
+        return self.compiler_type or "gcc"
+
+    @property
+    def libcxx(self) -> str:
+        return self.stdlib if self.stdlib and is_clang_variant(self.compiler_type) else "libstdc++"
+
+
 @contextlib.contextmanager
 def open_script(script: Path) -> Generator[TextIO, None, None]:
     with script.open("w", encoding="utf-8") as f:
@@ -421,7 +614,338 @@ def open_script(script: Path) -> Generator[TextIO, None, None]:
     script.chmod(0o755)
 
 
-class LibraryBuilder:
+class BaseLibraryBuilder:
+    """What the builders for every language share.
+
+    That is running the build and export scripts, and finding, uploading and annotating the resulting packages on the
+    conan server, along with its records of which builds failed.
+    """
+
+    script_filename = "cebuild.sh"
+    build_timeout = 600
+    # The files whose contents go to the conan server as a build's log.
+    log_files: tuple[str, ...] = ("buildlog.txt",)
+    conan_imports = "ConanFile, tools"
+
+    def __init__(
+        self,
+        logger,
+        language: str,
+        libname: str,
+        target_name: str,
+        install_context,
+        buildconfig: LibraryBuildConfig,
+        platform: LibraryPlatform = LibraryPlatform.Linux,
+    ):
+        self.logger = logger
+        self.language = language
+        self.libname = libname
+        self.buildconfig = buildconfig
+        self.install_context = install_context
+        self.target_name = target_name
+        self.platform = platform
+        self.forcebuild = False
+        self.current_buildparameters_obj: dict[str, Any] = defaultdict(lambda: [])
+        self.needs_uploading = 0
+        self.libid = self.libname  # TODO: CE libid might be different from yaml libname
+        self.conanserverproxy_token: str | None = None
+        self._possible_builds: PossibleBuilds | None = None
+        self._failed_builds: FailedBuilds | None = None
+        self._annotations_bulk: AnnotationsBulk | None = None
+        self._annotations_cache: dict[str, dict] = {}
+        self.http_session = requests.Session()
+
+        if self.language in _propsandlibs:
+            [self.compilerprops, self.libraryprops] = _propsandlibs[self.language]
+        else:
+            [self.compilerprops, self.libraryprops] = get_properties_compilers_and_libraries(
+                self.language, self.logger, self.platform, True
+            )
+            _propsandlibs[self.language] = [self.compilerprops, self.libraryprops]
+
+    def completeBuildConfig(self):
+        props = self.libraryprops[self.libid]
+        if "description" in props:
+            self.buildconfig.description = props["description"]
+        if "name" in props:
+            self.buildconfig.description = props["name"]
+        if "url" in props:
+            self.buildconfig.url = props["url"]
+
+    def get_commit_hash(self) -> str:
+        return self.target_name
+
+    @property
+    def conan_script_filename(self) -> str:
+        return "conanexport.ps1" if self.platform == LibraryPlatform.Windows else "conanexport.sh"
+
+    def setCurrentConanBuildParameters(self, buildtype, compiler_type, compiler, libcxx, arch, stdver):
+        self.current_buildparameters_obj["os"] = self.platform.value
+        self.current_buildparameters_obj["buildtype"] = buildtype
+        self.current_buildparameters_obj["compiler"] = compiler_type
+        self.current_buildparameters_obj["compiler_version"] = compiler
+        self.current_buildparameters_obj["libcxx"] = libcxx
+        self.current_buildparameters_obj["arch"] = arch
+        self.current_buildparameters_obj["stdver"] = stdver
+        # No build sets extra flags, but the setting is part of what identifies a package on the conan server.
+        self.current_buildparameters_obj["flagcollection"] = ""
+        self.current_buildparameters_obj["library"] = self.libid
+        self.current_buildparameters_obj["library_version"] = self.target_name
+
+    def writeconanscript(self, buildfolder):
+        conanparamsstr = conan_settings_args(self.current_buildparameters_obj)
+        with open_script(Path(buildfolder) / self.conan_script_filename) as f:
+            if self.platform == LibraryPlatform.Linux:
+                f.write("#!/bin/sh\n\n")
+            f.write(f"conan export-pkg . {self.libid}/{self.target_name} -f {conanparamsstr}\n")
+
+    def write_conan_file_to(self, f: TextIO) -> None:
+        f.write(f"from conans import {self.conan_imports}\n")
+        # The class name must be a valid Python identifier; library names may contain hyphens.
+        classname = re.sub(r"\W", "_", self.libid)
+        f.write(f"class {classname}Conan(ConanFile):\n")
+        f.write(f'    name = "{self.libid}"\n')
+        f.write(f'    version = "{self.target_name}"\n')
+        f.write('    settings = "os", "compiler", "build_type", "arch", "stdver", "flagcollection"\n')
+        f.write(f'    description = "{self.buildconfig.description}"\n')
+        f.write(f'    url = "{self.buildconfig.url}"\n')
+        f.write('    license = "None"\n')
+        f.write('    author = "None"\n')
+        f.write("    topics = None\n")
+        f.write("    def package(self):\n")
+        for line in self.conan_package_lines():
+            f.write(f"        {line}\n")
+        if package_info := self.conan_package_info_lines():
+            f.write("    def package_info(self):\n")
+            for line in package_info:
+                f.write(f"        {line}\n")
+
+    def conan_package_lines(self) -> list[str]:
+        """The body of the conan recipe's package(), which copies the built files into the package."""
+        raise NotImplementedError
+
+    def conan_package_info_lines(self) -> list[str]:
+        """The body of the conan recipe's package_info(), or nothing to leave it out."""
+        return []
+
+    def writeconanfile(self, buildfolder):
+        conanfile = Path(buildfolder) / "conanfile.py"
+        if conanfile.exists():
+            conanfile.unlink()
+        # LF everywhere: Windows and Linux builds upload the same recipe, and conan compares it byte for byte.
+        with (conanfile).open(mode="w", encoding="utf-8", newline="\n") as f:
+            self.write_conan_file_to(f)
+
+    def _run_script(self, filename: str, folder, timeout: float | None = None) -> bool:
+        shell = ["pwsh"] if self.platform == LibraryPlatform.Windows else []
+        return subprocess.call([*shell, f"./{filename}"], cwd=folder, timeout=timeout) == 0
+
+    def executeconanscript(self, buildfolder) -> BuildStatus:
+        if self._run_script(self.conan_script_filename, buildfolder):
+            self.logger.info("Export succesful")
+            return BuildStatus.Ok
+        return BuildStatus.Failed
+
+    def executebuildscript(self, buildfolder) -> BuildStatus:
+        try:
+            if self._run_script(self.script_filename, buildfolder, self.build_timeout):
+                self.logger.info(f"Build succeeded in {buildfolder}")
+                return BuildStatus.Ok
+            self.logger.debug(f"Build failed in {buildfolder}")
+            return BuildStatus.Failed
+        except subprocess.TimeoutExpired:
+            self.logger.info(f"Build timed out and was killed ({buildfolder})")
+            return BuildStatus.TimedOut
+
+    def _conan_get(self, url: str) -> requests.Response | None:
+        return resil_get(self.http_session, url, stream=False, timeout=_TIMEOUT)
+
+    def _conan_post(self, path: str, payload: dict[str, Any]) -> requests.Response:
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.conanserverproxy_token}"}
+        return resil_post(
+            self.http_session, f"{conanserver_url}/{path}", json_data=json.dumps(payload), headers=headers
+        )
+
+    def _get_possible_builds(self) -> PossibleBuilds:
+        """Return the conan-server /search response for this (libid, target_name), cached."""
+        if self._possible_builds is None:
+            self._possible_builds = fetch_possible_builds(self.libid, self.target_name, self._conan_get, self.logger)
+        return self._possible_builds
+
+    def get_conan_hash(self, buildfolder: str) -> str | None:
+        if self.install_context.dry_run:
+            return None
+        target = build_target_settings(self.current_buildparameters_obj)
+        return find_matching_package_id(self._get_possible_builds(), target)
+
+    def conanproxy_login(self):
+        url = f"{conanserver_url}/login"
+
+        login_body = defaultdict(lambda: [])
+        if os.environ.get("CONAN_PASSWORD"):
+            login_body["password"] = os.environ.get("CONAN_PASSWORD")
+        else:
+            try:
+                login_body["password"] = get_ssm_param("/compiler-explorer/conanpwd")
+            except SIGNED_OUT_ERRORS as exc:
+                raise RuntimeError(
+                    "No password found for conan server, setup AWS credentials to access the CE SSM, or set CONAN_PASSWORD environment variable"
+                ) from exc
+
+        request = resil_post(self.http_session, url, json_data=json.dumps(login_body))
+        if not request.ok:
+            self.logger.info(request.text)
+            raise PostFailure(f"Post failure for {url}: {request}")
+        else:
+            response = json.loads(request.content)
+            self.conanserverproxy_token = response["token"]
+
+    def post_build_result(
+        self, status: BuildStatus, logfolder, extralogtext: str | None = None, failed_flags: str | None = None
+    ) -> requests.Response:
+        """Record a build's result and logs on the conan server.
+
+        failed_flags replaces the flagcollection of a failed build.
+        """
+        logging_data = ""
+        for pattern in self.log_files:
+            for logfile in glob.glob(f"{logfolder}/{pattern}"):
+                logging_data += read_log_tail(logfile, build_log_max_bytes)
+        if status == BuildStatus.TimedOut:
+            logging_data += "\n\nBUILD TIMED OUT!!"
+        if extralogtext is not None:
+            logging_data += f"\n\n{extralogtext}"
+
+        params = self.current_buildparameters_obj | {"logging": logging_data, "commithash": self.get_commit_hash()}
+        if failed_flags is not None and status != BuildStatus.Ok:
+            params["flagcollection"] = failed_flags
+
+        response = self._conan_post("buildsuccess" if status == BuildStatus.Ok else "buildfailed", params)
+
+        # Failed/TimedOut add a failure row server-side; Ok deletes one. Either way the cache is stale.
+        self._failed_builds = None
+
+        return response
+
+    def _get_annotations_bulk(self) -> AnnotationsBulk:
+        if self._annotations_bulk is None:
+            self._annotations_bulk = fetch_all_annotations(self.libid, self.target_name, self._conan_get, self.logger)
+        return self._annotations_bulk
+
+    def get_build_annotations(self, buildfolder) -> dict[str, Any]:
+        cachekey = str(buildfolder)
+        if cachekey in self._annotations_cache:
+            self.logger.debug(f"Using cached annotations for {buildfolder}")
+            return self._annotations_cache[cachekey]
+
+        conanhash = self.get_conan_hash(buildfolder)
+        # Copy the entry from the bulk cache, because set_as_uploaded changes it before POSTing it back to the server.
+        result = {} if conanhash is None else dict(self._get_annotations_bulk().get(conanhash, {}))
+        self._annotations_cache[cachekey] = result
+        return result
+
+    def _get_failed_builds(self) -> FailedBuilds:
+        if self._failed_builds is None:
+            self._failed_builds = fetch_failed_builds(self.libid, self.target_name, self._conan_get, self.logger)
+        return self._failed_builds
+
+    def has_failure_record(self, failed_flags: str | None = None) -> bool:
+        """Whether this combination's last build failed, on whichever commit that was.
+
+        failed_flags is what post_build_result recorded as the flagcollection of the failed build, if it was given any.
+        """
+        params = self.current_buildparameters_obj
+        if failed_flags is not None:
+            params = params | {"flagcollection": failed_flags}
+        return match_failed_build(self._get_failed_builds(), params, None)
+
+    def is_already_uploaded(self, buildfolder) -> bool:
+        annotations = self.get_build_annotations(buildfolder)
+        return "commithash" in annotations and annotations["commithash"] == self.get_commit_hash()
+
+    def describe_binaries(self, buildfolder) -> dict[str, Any]:
+        """Annotations about the built files, to store with the package."""
+        return {}
+
+    def set_as_uploaded(self, buildfolder, build_method: dict[str, str] | None = None) -> None:
+        """Upload the package if the server doesn't have it yet, then annotate it with its commit and build_method."""
+        # We need the conan package_id (a deterministic SHA from compiler+version+libcxx+arch+...)
+        # to PUT annotations against /annotations/{lib}/{ver}/{package_id}. get_conan_hash
+        # derives the id by querying the server's /search index, which only lists packages
+        # already on the server -- so for a freshly built package, we must upload first.
+        if "commithash" not in self.get_build_annotations(buildfolder):
+            self.upload_builds()
+
+        conanhash = self.get_conan_hash(buildfolder)
+        if conanhash is None:
+            raise RuntimeError(f"Error determining conan hash in {buildfolder}")
+
+        self.logger.info(f"conanhash: {conanhash}")
+        # Start from nothing rather than the stored annotation: it can hold fields no build writes, such as the
+        # "file not found" error conanproxy once answered for a package without one, and they would be posted back.
+        annotations: dict[str, Any] = {"commithash": self.get_commit_hash()}
+        annotations.update(self.describe_binaries(buildfolder))
+        annotations.update(build_method or {})
+        self.logger.info(annotations)
+
+        path = f"annotations/{self.libid}/{self.target_name}/{conanhash}"
+        request = self._conan_post(path, annotations)
+        if not request.ok:
+            raise PostFailure(f"Post failure for {path}: {request}")
+
+        # We just wrote a new annotation server-side; the bulk cache is now stale.
+        self._annotations_bulk = None
+        self._annotations_cache[str(buildfolder)] = annotations
+
+    def export_package(self, buildfolder, build_method: dict[str, str] | None = None) -> BuildStatus:
+        """Export the built files to the local conan cache, then upload and annotate the package."""
+        self.writeconanscript(buildfolder)
+        if self.install_context.dry_run:
+            return BuildStatus.Ok
+        status = self.executeconanscript(buildfolder)
+        if status == BuildStatus.Ok:
+            self.needs_uploading += 1
+            self.set_as_uploaded(buildfolder, build_method)
+        return status
+
+    def build_cleanup(self, buildfolder):
+        if self.install_context.dry_run:
+            self.logger.info(f"Would remove directory {buildfolder} but in dry-run mode")
+        else:
+            shutil.rmtree(buildfolder, ignore_errors=True)
+            self.logger.info(f"Removing {buildfolder}")
+
+    def upload_builds(self):
+        if self.needs_uploading > 0:
+            if not self.install_context.dry_run:
+                self.logger.info("Uploading cached builds")
+                subprocess.check_call([
+                    "conan",
+                    "upload",
+                    f"{self.libid}/{self.target_name}",
+                    "--all",
+                    "-r=ceserver",
+                    "-c",
+                ])
+                self.logger.debug("Clearing cache to speed up next upload")
+                subprocess.check_call(["conan", "remove", "-f", f"{self.libid}/{self.target_name}"])
+            self.needs_uploading = 0
+            # Force re-fetch on next get_conan_hash so post-upload set_as_uploaded sees the new package.
+            self._possible_builds = None
+
+
+class LibraryBuilder(BaseLibraryBuilder):
+    build_timeout = 1200
+    log_files: tuple[str, ...] = (
+        "cebuild.sh",
+        "cebuild.ps1",
+        "cecmake*.txt",
+        "ceconfiglog.txt",
+        "cemake*.txt",
+        "ceinstall*.txt",
+    )
+    supported_archs = ["x86_64", "x86"]
+
     def __init__(
         self,
         logger,
@@ -432,78 +956,42 @@ class LibraryBuilder:
         install_context,
         buildconfig: LibraryBuildConfig,
         popular_compilers_only: bool,
-        platform: LibraryPlatform,
+        platform: LibraryPlatform = LibraryPlatform.Linux,
     ):
-        self.logger = logger
-        self.language = language
-        self.libname = libname
-        self.buildconfig = buildconfig
-        self.install_context = install_context
+        super().__init__(logger, language, libname, target_name, install_context, buildconfig, platform)
         self.sourcefolder = sourcefolder
-        self.target_name = target_name
-        self.forcebuild = False
-        self.current_buildparameters_obj: dict[str, Any] = defaultdict(lambda: [])
-        self.current_buildparameters: list[str] = []
-        self.needs_uploading = 0
-        self.libid = self.libname  # TODO: CE libid might be different from yaml libname
-        self.conanserverproxy_token = None
         self.current_commit_hash = ""
-        self.platform = platform
-        self._possible_builds: PossibleBuilds | None = None
-        self._failed_builds: FailedBuilds | None = None
-        self._annotations_bulk: AnnotationsBulk | None = None
-        self._annotations_cache: dict[str, dict] = {}
-        self.http_session = requests.Session()
-
         self.history = LibraryBuildHistory(self.logger)
-
-        if self.language in _propsandlibs:
-            [self.compilerprops, self.libraryprops] = _propsandlibs[self.language]
-        else:
-            [self.compilerprops, self.libraryprops] = get_properties_compilers_and_libraries(
-                self.language, self.logger, self.platform, True
-            )
-            _propsandlibs[self.language] = [self.compilerprops, self.libraryprops]
-
         self.check_compiler_popularity = popular_compilers_only
 
-        self.script_filename = "cebuild.sh"
         if self.platform == LibraryPlatform.Windows:
             self.script_filename = "cebuild.ps1"
-
-        if self.platform == LibraryPlatform.Windows:
-            self.buildconfig.package_install = True
 
         self.completeBuildConfig()
 
     def completeBuildConfig(self):
-        if "description" in self.libraryprops[self.libid]:
-            self.buildconfig.description = self.libraryprops[self.libid]["description"]
-        if "name" in self.libraryprops[self.libid]:
-            self.buildconfig.description = self.libraryprops[self.libid]["name"]
-        if "url" in self.libraryprops[self.libid]:
-            self.buildconfig.url = self.libraryprops[self.libid]["url"]
+        super().completeBuildConfig()
 
         if "staticliblink" in self.libraryprops[self.libid]:
             self.buildconfig.staticliblink = list(
-                set(self.buildconfig.staticliblink + self.libraryprops[self.libid]["staticliblink"])
+                dict.fromkeys(self.buildconfig.staticliblink + self.libraryprops[self.libid]["staticliblink"])
             )
 
         if "liblink" in self.libraryprops[self.libid]:
             self.buildconfig.sharedliblink = list(
-                set(self.buildconfig.sharedliblink + self.libraryprops[self.libid]["liblink"])
+                dict.fromkeys(self.buildconfig.sharedliblink + self.libraryprops[self.libid]["liblink"])
             )
 
         specificVersionDetails = get_specific_library_version_details(self.libraryprops, self.libid, self.target_name)
         if specificVersionDetails:
             if "staticliblink" in specificVersionDetails:
                 self.buildconfig.staticliblink = list(
-                    set(self.buildconfig.staticliblink + specificVersionDetails["staticliblink"])
+                    dict.fromkeys(self.buildconfig.staticliblink + specificVersionDetails["staticliblink"])
                 )
 
             if "liblink" in specificVersionDetails:
                 self.buildconfig.sharedliblink = list(
-                    set(self.buildconfig.sharedliblink + specificVersionDetails["liblink"])
+                    dict.fromkeys(self.buildconfig.sharedliblink + specificVersionDetails["liblink"])
                 )
 
         if self.buildconfig.lib_type == "headeronly":
@@ -550,7 +1038,7 @@ class LibraryBuilder:
         if match:
             return match[1]
         else:
-            match = re.search(r"--gxx-name=(\S*)", options)
+            match = re.search(r"-gxx-name=(\S*)", options)
             if match:
                 toolchainpath = Path(match[1]).parent / ".."
                 return os.path.abspath(toolchainpath)
@@ -605,15 +1093,15 @@ class LibraryBuilder:
         if exe in _compiler_support_output:
             return _compiler_support_output[exe]
 
-        fullenv = os.environ
-        fullenv["LD_LIBRARY_PATH"] = ldPath
+        ld_library_path = ldPath.replace("${exePath}", os.path.dirname(exe)).replace("|", ":")
+        fullenv = os.environ | {"LD_LIBRARY_PATH": ld_library_path}
         output = ""
 
         if not compilerType or compilerType == "win32-mingw-gcc":
             if "icc" in exe:
                 output = subprocess.check_output([exe, "--help"], env=fullenv).decode("utf-8", "ignore")
             else:
-                if "zapcc" not in exe and "icpx" not in exe:
+                if "zapcc" not in exe:
                     try:
                         output = subprocess.check_output([exe, "--target-help"], env=fullenv).decode("utf-8", "ignore")
                     except subprocess.CalledProcessError as e:
@@ -657,12 +1145,13 @@ class LibraryBuilder:
         if fixedTarget:
             return fixedTarget == arch
 
+        # icx's compilerType is remapped to gcc, so check for icpx before looking at the type.
+        if "icpx" in exe:
+            return arch == "x86" or arch == "x86_64"
+
         output = self.get_compiler_support_output(exe, compilerType, ldPath)
-        if not compilerType:
-            if "icpx" in exe:
-                return arch == "x86" or arch == "x86_64"
-            elif "zapcc" in exe:
-                return arch == "x86" or arch == "x86_64"
+        if not compilerType and "zapcc" in exe:
+            return arch == "x86" or arch == "x86_64"
 
         check_text = self.get_support_check_text(exe, compilerType, arch)
         if check_text in output:
@@ -672,14 +1161,37 @@ class LibraryBuilder:
             self.logger.debug(f"Compiler {exe} does not support {arch}")
             return False
 
-    def does_compiler_support_x86(self, exe, compilerType, options, ldPath):
-        cachekey = f"{exe}|{options}"
-        if cachekey not in _supports_x86:
-            _supports_x86[cachekey] = self.does_compiler_support(exe, compilerType, "x86", options, ldPath)
-        return _supports_x86[cachekey]
+    def can_link_runtime(self, compiler: str, arch: str, stdlib: str) -> bool:
+        """Whether the compiler can link a trivial program for this arch and stdlib.
 
-    def does_compiler_support_amd64(self, exe, compilerType, options, ldPath):
-        return self.does_compiler_support(exe, compilerType, "x86_64", options, ldPath)
+        Generating code for 32-bit x86, or compiling against libc++, is not enough: the runtime has to be installed
+        too, and often isn't. CE's clangs ship libc++ for x86_64 only, and a clang without --gcc-toolchain links
+        against the host gcc, which has no 32-bit runtime. MinGW compilers list x86 as a target, but come with 64-bit
+        libraries only. Every library build for such a combination fails.
+        """
+        compiler_type = self.get_compiler_type(compiler)
+        flags = []
+        if arch == "x86":
+            flags += x86_32_arch_flag(compiler_type).split()
+        if stdlib and is_clang_variant(compiler_type):
+            flags.append(f"-stdlib={stdlib}")
+        if not flags:
+            return True
+
+        props = self.compilerprops[compiler]
+        exe = props["exe"]
+        flagstr = " ".join(flags)
+        cachekey = f"{exe}|{props['options']}|{flagstr}"
+        if cachekey not in _can_link:
+            env = os.environ | {"LD_LIBRARY_PATH": ld_library_path(props)} | multiarch_env(props, host_multiarch())
+            with tempfile.TemporaryDirectory() as tmpdir:
+                # Probe in the library's language: a C compiler's options may set a C -std=, which C++ rejects.
+                source = Path(tmpdir) / ("probe.c" if self.language == "c" else "probe.cpp")
+                source.write_text("int main() { return 0; }\n")
+                command = [exe, *shlex.split(props["options"]), *flags, str(source), "-o", str(Path(tmpdir) / "probe")]
+                result = subprocess.run(command, env=env, capture_output=True, check=False, timeout=60)
+            _can_link[cachekey] = result.returncode == 0
+        return _can_link[cachekey]
 
     def replace_optional_arg(self, arg, name, value):
         self.logger.debug(f"replace_optional_arg('{arg}', '{name}', '{value}')")
@@ -689,50 +1201,36 @@ class LibraryBuilder:
         else:
             return arg.replace("%" + name + "%", value)
 
-    def expand_make_arg(self, arg, compilerTypeOrGcc, buildtype, arch, stdver, stdlib):
-        expanded = arg
+    def expand_make_arg(self, arg: str, build: CompilerBuild) -> str:
+        on_windows = self.platform == LibraryPlatform.Windows
+        values = {
+            "compilerTypeOrGcc": build.compiler_type_or_gcc,
+            "buildtype": build.buildtype,
+            "arch": build.arch,
+            "stdver": build.stdver,
+            "stdlib": build.stdlib,
+            "intelarch": {"x86": "ia32", "x86_64": "intel64"}.get(build.arch, ""),
+            "cmake_bool_not_windows": "OFF" if on_windows else "ON",
+            "cmake_bool_windows": "ON" if on_windows else "OFF",
+        }
+        for name, value in values.items():
+            arg = self.replace_optional_arg(arg, name, value)
+        return arg
 
-        expanded = self.replace_optional_arg(expanded, "compilerTypeOrGcc", compilerTypeOrGcc)
-        expanded = self.replace_optional_arg(expanded, "buildtype", buildtype)
-        expanded = self.replace_optional_arg(expanded, "arch", arch)
-        expanded = self.replace_optional_arg(expanded, "stdver", stdver)
-        expanded = self.replace_optional_arg(expanded, "stdlib", stdlib)
-
-        intelarch = ""
-        if arch == "x86":
-            intelarch = "ia32"
-        elif arch == "x86_64":
-            intelarch = "intel64"
-
-        expanded = self.replace_optional_arg(expanded, "intelarch", intelarch)
-
-        cmake_bool_windows = "OFF"
-        cmake_bool_not_windows = "ON"
-        if self.platform == LibraryPlatform.Windows:
-            cmake_bool_windows = "ON"
-            cmake_bool_not_windows = "OFF"
-
-        expanded = self.replace_optional_arg(expanded, "cmake_bool_not_windows", cmake_bool_not_windows)
-        expanded = self.replace_optional_arg(expanded, "cmake_bool_windows", cmake_bool_windows)
-
-        return expanded
-
-    def expand_build_script_line(
-        self, line: str, buildos, buildtype, compilerTypeOrGcc, compiler, compilerexe, libcxx, arch, stdver, extraflags
-    ):
-        expanded = line
-
-        expanded = self.replace_optional_arg(expanded, "buildos", buildos)
-        expanded = self.replace_optional_arg(expanded, "buildtype", buildtype)
-        expanded = self.replace_optional_arg(expanded, "compilerTypeOrGcc", compilerTypeOrGcc)
-        expanded = self.replace_optional_arg(expanded, "compiler", compiler)
-        expanded = self.replace_optional_arg(expanded, "compilerexe", compilerexe)
-        expanded = self.replace_optional_arg(expanded, "libcxx", libcxx)
-        expanded = self.replace_optional_arg(expanded, "arch", arch)
-        expanded = self.replace_optional_arg(expanded, "stdver", stdver)
-        expanded = self.replace_optional_arg(expanded, "extraflags", extraflags)
-
-        return expanded
+    def expand_build_script_line(self, line: str, build: CompilerBuild) -> str:
+        values = {
+            "buildos": self.platform.value,
+            "buildtype": build.buildtype,
+            "compilerTypeOrGcc": build.compiler_type_or_gcc,
+            "compiler": build.compiler,
+            "compilerexe": build.exe,
+            "libcxx": build.libcxx,
+            "arch": build.arch,
+            "stdver": build.stdver,
+        }
+        for name, value in values.items():
+            line = self.replace_optional_arg(line, name, value)
+        return line
 
     def script_env(self, var_name: str, var_value: str):
         if self.platform == LibraryPlatform.Linux:
@@ -743,27 +1241,32 @@ class LibraryBuilder:
 
     def script_addtoend_env(self, var_name: str, var_value: str):
         if self.platform == LibraryPlatform.Linux:
-            return f'export {var_name}="{var_name}:{var_value}"\n'
+            return f'export {var_name}="${var_name}:{var_value}"\n'
         elif self.platform == LibraryPlatform.Windows:
             escaped_var_value = var_value.replace('"', '`"')
             return f'$env:{var_name}="$env:{var_name};{escaped_var_value}"\n'
 
-    def script_run_logged(self, command: str, log_file: str, failure_message: str) -> str:
+    def script_run_logged(self, command: str, log_file: str, failure_message: str, abort: bool = True) -> str:
         """Run a command, redirect its output to log_file, and surface the log tail on failure.
 
         Emitted in the right shell dialect per platform: bash for Linux (cebuild.sh) and
         PowerShell for Windows (cebuild.ps1). The bash `|| { ...; }` form is not valid
         PowerShell, so Windows gets an explicit $LASTEXITCODE check instead.
+        With abort false, the script carries on after a failure.
         """
         if self.platform == LibraryPlatform.Windows:
             # Header-only packages fall back to copying the source headers, so a failing cmake step must not abort.
-            exit_on_failure = "" if self.buildconfig.lib_type == "headeronly" else "; exit 1"
+            exit_on_failure = "; exit 1" if abort and self.buildconfig.lib_type != "headeronly" else ""
             return (
                 f"{command} > {log_file} 2>&1\n"
                 f"if ($LASTEXITCODE -ne 0) {{ Write-Host '{failure_message}'; "
                 f"Get-Content -Tail 200 {log_file}{exit_on_failure} }}\n"
             )
-        return f"{command} > {log_file} 2>&1 || {{ echo '{failure_message}' >&2; tail -200 {log_file} >&2; exit 1; }}\n"
+        exit_on_failure = " exit 1;" if abort else ""
+        return (
+            f"{command} > {log_file} 2>&1 || "
+            f"{{ echo '{failure_message}' >&2; tail -200 {log_file} >&2;{exit_on_failure} }}\n"
+        )
 
     def headeronly_copy_fallback(self, installfolder, sourcefolder) -> str:
         """PowerShell that copies the source headers into install/include when cmake installed none."""
@@ -778,25 +1281,15 @@ class LibraryBuilder:
             "}\n"
         )
 
-    def writebuildscript(
-        self,
-        buildfolder,
-        installfolder,
-        sourcefolder,
-        compiler,
-        compileroptions,
-        compilerexe,
-        compilerType,
-        toolchain,
-        buildos,
-        buildtype,
-        arch,
-        stdver,
-        stdlib,
-        flagscombination,
-        ldPath,
-        compiler_props,
-    ):
+    def writebuildscript(self, buildfolder, installfolder, build: CompilerBuild):
+        sourcefolder = self.sourcefolder
+        compilerexe = build.exe
+        compilerType = build.compiler_type
+        compileroptions = build.options
+        toolchain = build.toolchain
+        arch = build.arch
+        is_msvc = build.is_msvc
+
         with open_script(Path(buildfolder) / self.script_filename) as f:
             compilerexecc = ""
             if self.platform == LibraryPlatform.Linux:
@@ -807,6 +1300,8 @@ class LibraryBuilder:
                     compilerexecc = f"{compilerexecc}"
                 elif compilerexe.endswith("g++"):
                     compilerexecc = f"{compilerexecc}cc"
+                elif compilerexe.endswith("icpx"):
+                    compilerexecc = f"{compilerexe[:-4]}icx"
                 elif compilerType == "edg":
                     # EDG only accepts C++; leave CC unset so CMake finds a working system C compiler
                     # instead of failing its "can the compiler compile a simple C program" check.
@@ -848,12 +1343,10 @@ class LibraryBuilder:
                     f.write(self.script_env("CC", compilerexecc))
                 f.write(self.script_env("CXX", compilerexe))
 
-            is_msvc = compilerType == "win32-vc"
-
             libparampaths = []
             archflag = ""
             if is_msvc:
-                libparampaths = compiler_props["libPath"].split(";")
+                libparampaths = build.props["libPath"].split(";")
             else:
                 if not arch or arch == "x86_64":
                     # note: native arch for the compiler, so most of the time 64, but not always
@@ -867,10 +1360,7 @@ class LibraryBuilder:
                     if os.path.exists(f"{toolchain}/lib32"):
                         libparampaths.append(f"{toolchain}/lib32")
 
-                    if compilerType == "clang" or compilerType == "win32-mingw-clang":
-                        archflag = "-m32"
-                    elif not compilerType or compilerType == "gcc" or compilerType == "win32-mingw-gcc":
-                        archflag = "-march=i386 -m32"
+                    archflag = x86_32_arch_flag(compilerType)
 
             rpathflags = ""
             ldflags = ""
@@ -883,8 +1373,8 @@ class LibraryBuilder:
                     rpathflags += f"-Wl,-rpath={path} "
 
             if is_msvc:
-                f.write(self.script_env("INCLUDE", compiler_props["includePath"]))
-                f.write(self.script_env("LIB", compiler_props["libPath"]))
+                f.write(self.script_env("INCLUDE", build.props["includePath"]))
+                f.write(self.script_env("LIB", build.props["libPath"]))
                 # extra path is needed for msvc, because .dll's are placed in the x64 path and not the other architectures
                 #  somehow this is not a thing on CE, but it is an issue for when used with CMake
                 x64path = Path(compilerexe).parent / "../x64"
@@ -893,8 +1383,6 @@ class LibraryBuilder:
                 for path in libparampaths:
                     if path:
                         ldflags += f"-L{path} "
-
-            ldlibpathsstr = ldPath.replace("${exePath}", os.path.dirname(compilerexe)).replace("|", ":")
 
             sysrootpath = self.getSysrootPathFromOptions(compileroptions)
             sysrootparam = ""
@@ -928,63 +1416,60 @@ class LibraryBuilder:
                 if shorttarget == "x86_64" and arch == "x86":
                     boosttarget = "i386"
 
-            f.write(self.script_env("LD_LIBRARY_PATH", ldlibpathsstr))
+            if boosttarget == "i386":
+                ldflags += "-latomic "
+
+            f.write(self.script_env("LD_LIBRARY_PATH", ld_library_path(build.props)))
             f.write(self.script_env("LDFLAGS", f"{ldflags} {rpathflags}"))
             if self.platform == LibraryPlatform.Linux:
                 f.write(self.script_env("NUMCPUS", "$(nproc)"))
+                for var_name, var_value in multiarch_env(build.props, host_multiarch()).items():
+                    f.write(self.script_env(var_name, var_value))
 
-            stdverflag = ""
-            if stdver:
-                stdverflag = f"-std={stdver}"
+            stdverflag = f"-std={build.stdver}" if build.stdver else ""
 
             stdlibflag = ""
-            if stdlib and is_clang_variant(compilerType):
-                libcxx = stdlib
-                stdlibflag = f"-stdlib={stdlib}"
-                if stdlibflag in compileroptions:
-                    stdlibflag = ""
-            else:
-                libcxx = "libstdc++"
-
-            extraflags = " ".join(x for x in flagscombination)
-
-            compilerTypeOrGcc = compilerType or "gcc"
+            if build.stdlib and is_clang_variant(compilerType) and f"-stdlib={build.stdlib}" not in compileroptions:
+                stdlibflag = f"-stdlib={build.stdlib}"
 
             if is_msvc:
                 compileroptions = compileroptions.replace("/source-charset:utf-8", "")
-
-            if boosttarget == "i386":
-                compileroptions += " -latomic"
 
             cuda_flags = ""
             if compilerType == "nvcc":
                 # nvcc-only options (e.g. --compiler-bindir) belong to the CUDA flags; the host
                 # gcc used for CC/CXX would reject them.
-                cuda_flags = f"{compileroptions} {archflag} {stdverflag} {extraflags}"
+                cuda_flags = f"{compileroptions} {archflag} {stdverflag}"
                 host_compileroptions = re.sub(r"--compiler-bindir[= ]\S+", "", compileroptions).strip()
             else:
                 host_compileroptions = compileroptions
 
-            cxx_flags = f"{host_compileroptions} {archflag} {stdverflag} {stdlibflag} {extraflags}"
+            if re.search(r"-std=c\+\+", host_compileroptions):
+                # In CE's configuration today, the compilers whose options pin a C++ standard are the
+                # experimental ones, and their -f options turn on a feature that needs that standard
+                # (-freflection, -fpattern-matching, ...). Those compilers reject the flags in C, and under
+                # the older -std a library may set, so leave them out. A future compiler that pins -std
+                # and also needs an ABI-relevant -f option would lose it here.
+                host_compileroptions = re.sub(r"(?<!\S)(-Xclang\s+)?-f\S+\s*", "", host_compileroptions).strip()
+
+            cxx_flags = f"{host_compileroptions} {archflag} {stdverflag} {stdlibflag}"
             c_compileroptions = re.sub(r"-std=c\+\+\w+\s*", "", host_compileroptions).strip()
-            c_flags = f"{c_compileroptions} {archflag} {extraflags}"
+            c_flags = f"{c_compileroptions} {archflag}"
             asm_flags = f"{archflag}"
 
-            expanded_configure_flags = [
-                self.expand_make_arg(arg, compilerTypeOrGcc, buildtype, arch, stdver, stdlib)
-                for arg in self.buildconfig.configure_flags
-            ]
+            expanded_configure_flags = [self.expand_make_arg(arg, build) for arg in self.buildconfig.configure_flags]
             configure_flags = " ".join(expanded_configure_flags)
 
             make_utility = self.buildconfig.make_utility
 
             if self.buildconfig.build_type == "cmake" or self.buildconfig.build_type == "none":
-                expanded_cmake_args = [
-                    self.expand_make_arg(arg, compilerTypeOrGcc, buildtype, arch, stdver, stdlib)
-                    for arg in self.buildconfig.extra_cmake_arg
-                ]
+                expanded_cmake_args = [self.expand_make_arg(arg, build) for arg in self.buildconfig.extra_cmake_arg]
 
                 if self.platform == LibraryPlatform.Windows:
+                    # PowerShell splits an unquoted argument that starts with "-" at its first ".", so
+                    # -DCMAKE_POLICY_VERSION_MINIMUM=3.10 reaches CMake as "...=3" and ".10". Quote every
+                    # word; an entry may hold several arguments separated by spaces.
+                    expanded_cmake_args = [" ".join(f'"{word}"' for word in arg.split()) for arg in expanded_cmake_args]
                     if compilerexecc:
                         expanded_cmake_args = expanded_cmake_args + ["-D", f'"CMAKE_C_COMPILER={compilerexecc}"']
                     expanded_cmake_args = expanded_cmake_args + ["-D", f'"CMAKE_CXX_COMPILER={compilerexe}"']
@@ -993,11 +1478,9 @@ class LibraryBuilder:
                 # CMake turns EXTERNAL_TOOLCHAIN into --gcc-toolchain= for clang and nvhpc. Both locate
                 # their own gcc -- nvhpc's is baked into its localrc by makelocalrc at install time --
                 # and the toolchain we derive for them is their own install root, which holds no gcc.
-                # Only pass one when the compiler options name a specific one. win32-mingw-clang is
-                # the exception: its install root is the mingw toolchain, so the derived path is right.
-                picks_own_gcc = (
-                    is_clang_variant(compilerTypeOrGcc) and compilerTypeOrGcc != "win32-mingw-clang"
-                ) or is_nvhpc_compiler(compilerexe)
+                # Only pass one when the compiler options name a specific one. MinGW clangs find their
+                # libraries relative to themselves and never read the flag, which -Werror turns into an error.
+                picks_own_gcc = is_clang_variant(compilerType) or is_nvhpc_compiler(compilerexe)
                 if picks_own_gcc and "--gcc-toolchain=" not in compileroptions:
                     toolchainparam = ""
                 else:
@@ -1016,6 +1499,18 @@ class LibraryBuilder:
                                 ' "-DBOOST_IOSTREAMS_ENABLE_BZIP2=OFF" "-DBOOST_IOSTREAMS_ENABLE_LZMA=OFF" '
                                 '"-DBOOST_IOSTREAMS_ENABLE_ZSTD=OFF" "-DBOOST_LOCALE_ENABLE_ICU=OFF" '
                             )
+                    # Windows reports its processor as AMD64, which no triple uses, and has no cross builds.
+                    system_name = cmake_system_name(target, platform.machine())
+                    if self.platform == LibraryPlatform.Linux and system_name:
+                        targetparams += f' "-DCMAKE_SYSTEM_NAME={system_name}"'
+                        # A bare-metal compiler has no sysroot, so its own install root stands in: a
+                        # library then finds no packages at all, rather than the host's.
+                        target_root = sysrootpath or compiler_sysroot(compilerexe) or toolchain
+                        targetparams += cmake_find_root_args(
+                            target_root, [sourcefolder, buildfolder, installfolder], expanded_cmake_args
+                        )
+                        for var_name, var_value in pkg_config_env(target_root).items():
+                            f.write(self.script_env(var_name, var_value))
 
                 generator = ""
                 if self.platform == LibraryPlatform.Linux:
@@ -1025,25 +1520,25 @@ class LibraryBuilder:
                     generator = "-GNinja"
 
                 for line in self.buildconfig.prebuild_script:
-                    expanded_line = self.expand_build_script_line(
-                        line,
-                        buildos,
-                        buildtype,
-                        compilerTypeOrGcc,
-                        compiler,
-                        compilerexe,
-                        libcxx,
-                        arch,
-                        stdver,
-                        extraflags,
-                    )
+                    expanded_line = self.expand_build_script_line(line, build)
                     f.write(f"{expanded_line}\n")
 
-                # Use appropriate CMAKE_*_FLAGS based on build type
-                cmake_flags_suffix = "_DEBUG" if buildtype == "Debug" else "_RELEASE"
+                # Our flags (arch, -stdlib, toolchain, the compiler's own options) apply whatever the
+                # build type, so they seed CMAKE_<LANG>_FLAGS via its _INIT variable. CMake adds its own
+                # platform defaults to that, and CMAKE_BUILD_TYPE picks the per-config flags: CMake's
+                # defaults (-g for Debug, -O3 -DNDEBUG for Release) or whatever the library's
+                # CMakeLists.txt sets. Setting CMAKE_<LANG>_FLAGS_<CONFIG> ourselves would replace
+                # those, which is how Debug packages used to lose -g. We add -g for every build type
+                # because CE needs the debug info (objdump, separating library from user code) and it
+                # doesn't change code generation.
+                # MSVC gets the same treatment, so Release keeps CMake's /MD /O2 /Ob2 /DNDEBUG. Replacing
+                # them left Release packages unoptimised and without NDEBUG, so Google Benchmark
+                # warned that it was built as DEBUG. cl has no -g, and /Z7 is not needed here.
+                cmake_flags_suffix = "_INIT"
+                debug_info_flag = "" if is_msvc else " -g"
                 cudaflagsparam = ""
                 if compilerType == "nvcc" and not self.buildconfig.cxx_compiler_wrapper:
-                    cudaflagsparam = f'"-DCMAKE_CUDA_FLAGS{cmake_flags_suffix}={cuda_flags}"'
+                    cudaflagsparam = f'"-DCMAKE_CUDA_FLAGS{cmake_flags_suffix}={cuda_flags}{debug_info_flag}"'
 
                 # clang finds the toolkit through --cuda-path, which find_package(CUDAToolkit) does
                 # not read, so name the root for it. nvcc builds don't need this: their toolkit is
@@ -1051,12 +1546,20 @@ class LibraryBuilder:
                 cuda_path = self.getCudaPathFromOptions(compileroptions)
                 cudatoolkitparam = f'"-DCUDAToolkit_ROOT={cuda_path}"' if cuda_path else ""
 
+                # CMake 4 refuses to configure a project whose cmake_minimum_required is older than 3.5,
+                # which rules out older releases of many libraries. CMAKE_POLICY_VERSION_MINIMUM only
+                # raises a policy version that is below it, so projects that ask for 3.5 or later are
+                # unaffected. It is set in the environment so that it also reaches the separate CMake
+                # projects that some libraries configure while they are being configured, such as dlib's
+                # check for C++11. A library can still raise it with its own -D argument.
+                f.write(self.script_env("CMAKE_POLICY_VERSION_MINIMUM", "3.5"))
                 cmakecmd = (
                     f'cmake --install-prefix "{installfolder}" {generator} "-DCMAKE_VERBOSE_MAKEFILE=ON" '
-                    f'{targetparams} "-DCMAKE_BUILD_TYPE={buildtype}" {toolchainparam} {sysrootparam} '
+                    f'{targetparams} "-DCMAKE_BUILD_TYPE={build.buildtype}" {toolchainparam} {sysrootparam} '
                     f"{cudatoolkitparam} "
-                    f'"-DCMAKE_CXX_FLAGS{cmake_flags_suffix}={cxx_flags}" "-DCMAKE_C_FLAGS{cmake_flags_suffix}={c_flags}" '
-                    f'"-DCMAKE_ASM_FLAGS{cmake_flags_suffix}={asm_flags}" {cudaflagsparam} {extracmakeargs} {sourcefolder}'
+                    f'"-DCMAKE_CXX_FLAGS{cmake_flags_suffix}={cxx_flags}{debug_info_flag}" '
+                    f'"-DCMAKE_C_FLAGS{cmake_flags_suffix}={c_flags}{debug_info_flag}" '
+                    f'"-DCMAKE_ASM_FLAGS{cmake_flags_suffix}={asm_flags}{debug_info_flag}" {cudaflagsparam} {extracmakeargs} {sourcefolder}'
                 )
                 cmakeline = self.script_run_logged(cmakecmd, "cecmakelog.txt", "cmake configure failed:")
                 self.logger.debug(cmakeline)
@@ -1072,11 +1575,7 @@ class LibraryBuilder:
                     par_args = ["-j$NUMCPUS"]
 
                 extramakeargs = " ".join(
-                    par_args
-                    + [
-                        self.expand_make_arg(arg, compilerTypeOrGcc, buildtype, arch, stdver, stdlib)
-                        for arg in self.buildconfig.extra_make_arg
-                    ]
+                    par_args + [self.expand_make_arg(arg, build) for arg in self.buildconfig.extra_make_arg]
                 )
 
                 if len(self.buildconfig.make_targets) != 0:
@@ -1098,10 +1597,25 @@ class LibraryBuilder:
                             )
                 else:
                     lognum = 0
+                    # A failing step here never stops the build: a library name need not be a target, and the
+                    # whole-project build below runs when the per-library targets produced nothing.
                     for lib in itertools.chain(self.buildconfig.staticliblink, self.buildconfig.sharedliblink):
-                        f.write(f"cmake --build . {extramakeargs} --target={lib} > cemakelog_{lognum}.txt 2>&1\n")
+                        f.write(
+                            self.script_run_logged(
+                                f"cmake --build . {extramakeargs} --target={lib}",
+                                f"cemakelog_{lognum}.txt",
+                                f"cmake --build {lib} failed:",
+                                abort=False,
+                            )
+                        )
                         lognum += 1
 
+                    fallback_build = self.script_run_logged(
+                        f"cmake --build . {extramakeargs}",
+                        f"cemakelog_{lognum}.txt",
+                        "cmake --build failed:",
+                        abort=False,
+                    )
                     if self.platform == LibraryPlatform.Linux:
                         if len(self.buildconfig.staticliblink) != 0:
                             f.write("libsfound=$(find . -iname 'lib*.a')\n")
@@ -1109,12 +1623,12 @@ class LibraryBuilder:
                             f.write("libsfound=$(find . -iname 'lib*.so*')\n")
 
                         f.write('if [ "$libsfound" = "" ]; then\n')
-                        f.write(f"  cmake --build . {extramakeargs} > cemakelog_{lognum}.txt 2>&1\n")
+                        f.write(fallback_build)
                         f.write("fi\n")
                     elif self.platform == LibraryPlatform.Windows:
                         f.write("$libs = Get-Childitem -Path ./**.lib -Recurse -ErrorAction SilentlyContinue\n")
                         f.write("if ($libs.count -eq 0) {\n")
-                        f.write(f"  cmake --build . {extramakeargs} > cemakelog_{lognum}.txt 2>&1\n")
+                        f.write(fallback_build)
                         f.write("}\n")
 
                 if self.buildconfig.package_install:
@@ -1128,8 +1642,9 @@ class LibraryBuilder:
                     f.write("make clean > cemakeclean.txt 2>&1 || /bin/true\n")
                 f.write("rm -f *.so*\n")
                 f.write("rm -f *.a\n")
-                f.write(self.script_env("CXXFLAGS", cxx_flags))
-                f.write(self.script_env("CFLAGS", c_flags))
+                make_flags = "" if is_msvc else MAKE_BUILD_TYPE_FLAGS.get(build.buildtype, "")
+                f.write(self.script_env("CXXFLAGS", f"{make_flags} {cxx_flags}".strip()))
+                f.write(self.script_env("CFLAGS", f"{make_flags} {c_flags}".strip()))
                 logdir = ""
                 if self.buildconfig.source_folder:
                     f.write("LOGDIR=$(pwd)/\n")
@@ -1150,30 +1665,49 @@ class LibraryBuilder:
                         )
 
                 for line in self.buildconfig.prebuild_script:
-                    f.write(f"{line}\n")
+                    expanded_line = self.expand_build_script_line(line, build)
+                    f.write(f"{expanded_line}\n")
 
                 par_args = []
                 if self.platform == LibraryPlatform.Linux:
                     par_args = ["-j$NUMCPUS"]
 
                 extramakeargs = " ".join(
-                    par_args
-                    + [
-                        self.expand_make_arg(arg, compilerTypeOrGcc, buildtype, arch, stdver, stdlib)
-                        for arg in self.buildconfig.extra_make_arg
-                    ]
+                    par_args + [self.expand_make_arg(arg, build) for arg in self.buildconfig.extra_make_arg]
                 )
 
                 if len(self.buildconfig.make_targets) != 0:
                     for lognum, target in enumerate(self.buildconfig.make_targets):
-                        f.write(f"{make_utility} {extramakeargs} {target} > {logdir}cemakelog_{lognum}.txt 2>&1\n")
+                        f.write(
+                            self.script_run_logged(
+                                f"{make_utility} {extramakeargs} {target}",
+                                f"{logdir}cemakelog_{lognum}.txt",
+                                f"{make_utility} {target} failed:",
+                                # A failing make step has never stopped the build, and some libraries (protobuf's
+                                # "check" target) rely on that to package what was built, so only log it.
+                                abort=False,
+                            )
+                        )
                 else:
                     lognum = 0
                     for lib in itertools.chain(self.buildconfig.staticliblink, self.buildconfig.sharedliblink):
-                        f.write(f"{make_utility} {extramakeargs} {lib} > {logdir}cemakelog_{lognum}.txt 2>&1\n")
+                        f.write(
+                            self.script_run_logged(
+                                f"{make_utility} {extramakeargs} {lib}",
+                                f"{logdir}cemakelog_{lognum}.txt",
+                                f"{make_utility} {lib} failed:",
+                                abort=False,
+                            )
+                        )
                         lognum += 1
 
                     if not self.buildconfig.package_install:
+                        fallback_build = self.script_run_logged(
+                            f"{make_utility} {extramakeargs} all",
+                            f"{logdir}cemakelog_{lognum}.txt",
+                            f"{make_utility} all failed:",
+                            abort=False,
+                        )
                         if self.platform == LibraryPlatform.Linux:
                             if len(self.buildconfig.staticliblink) != 0:
                                 f.write("libsfound=$(find . -iname 'lib*.a')\n")
@@ -1181,16 +1715,23 @@ class LibraryBuilder:
                                 f.write("libsfound=$(find . -iname 'lib*.so*')\n")
 
                             f.write('if [ "$libsfound" = "" ]; then\n')
-                            f.write(f"  {make_utility} {extramakeargs} all > {logdir}cemakelog_{lognum}.txt 2>&1\n")
+                            f.write(fallback_build)
                             f.write("fi\n")
                         elif self.platform == LibraryPlatform.Windows:
                             f.write("$libs = Get-Childitem -Path ./**.lib -Recurse -ErrorAction SilentlyContinue\n")
                             f.write("if ($libs.count -eq 0) {\n")
-                            f.write(f"  {make_utility} {extramakeargs} all > {logdir}cemakelog_{lognum}.txt 2>&1\n")
+                            f.write(fallback_build)
                             f.write("}\n")
 
                 if self.buildconfig.package_install:
-                    f.write(f"{make_utility} install > {logdir}ceinstall_0.txt 2>&1\n")
+                    f.write(
+                        self.script_run_logged(
+                            f"{make_utility} install",
+                            f"{logdir}ceinstall_0.txt",
+                            f"{make_utility} install failed:",
+                            abort=False,
+                        )
+                    )
 
             if not self.buildconfig.package_install:
                 for lib in self.buildconfig.staticliblink:
@@ -1200,114 +1741,35 @@ class LibraryBuilder:
                     f.write(f"find . -iname 'lib{lib}*.so*' -type f,l -exec mv {{}} . \\;\n")
 
             for line in self.buildconfig.postbuild_script:
-                expanded_line = self.expand_build_script_line(
-                    line, buildos, buildtype, compilerTypeOrGcc, compiler, compilerexe, libcxx, arch, stdver, extraflags
-                )
+                expanded_line = self.expand_build_script_line(line, build)
                 f.write(f"{expanded_line}\n")
 
-        if self.buildconfig.lib_type == "cshared":
-            self.setCurrentConanBuildParameters(
-                buildos, buildtype, "cshared", "cshared", libcxx, arch, stdver, extraflags
-            )
-        elif self.buildconfig.lib_type == "headeronly":
-            self.setCurrentConanBuildParameters(
-                buildos, buildtype, "headeronly", "headeronly", libcxx, arch, stdver, extraflags
-            )
+        if self.buildconfig.lib_type in ("cshared", "headeronly"):
+            conan_compiler_type = conan_compiler = self.buildconfig.lib_type
         else:
-            self.setCurrentConanBuildParameters(
-                buildos, buildtype, compilerTypeOrGcc, compiler, libcxx, arch, stdver, extraflags
-            )
-
-    def setCurrentConanBuildParameters(
-        self, buildos, buildtype, compilerTypeOrGcc, compiler, libcxx, arch, stdver, extraflags
-    ):
-        self.current_buildparameters_obj["os"] = buildos
-        self.current_buildparameters_obj["buildtype"] = buildtype
-        self.current_buildparameters_obj["compiler"] = compilerTypeOrGcc
-        self.current_buildparameters_obj["compiler_version"] = compiler
-        self.current_buildparameters_obj["libcxx"] = libcxx
-        self.current_buildparameters_obj["arch"] = arch
-        self.current_buildparameters_obj["stdver"] = stdver
-        self.current_buildparameters_obj["flagcollection"] = extraflags
-        self.current_buildparameters_obj["library"] = self.libid
-        self.current_buildparameters_obj["library_version"] = self.target_name
-
-        self.current_buildparameters = [
-            "-s",
-            f"os={buildos}",
-            "-s",
-            f"build_type={buildtype}",
-            "-s",
-            f"compiler={compilerTypeOrGcc}",
-            "-s",
-            f"compiler.version={compiler}",
-            "-s",
-            f"compiler.libcxx={libcxx}",
-            "-s",
-            f"arch={arch}",
-            "-s",
-            f"stdver={stdver}",
-            "-s",
-            f"flagcollection={extraflags}",
-        ]
-
-    def writeconanscript(self, buildfolder):
-        conanparamsstr = " ".join(self.current_buildparameters)
-
-        if self.platform == LibraryPlatform.Linux:
-            with open_script(Path(buildfolder) / "conanexport.sh") as f:
-                f.write("#!/bin/sh\n\n")
-                f.write(f"conan export-pkg . {self.libname}/{self.target_name} -f {conanparamsstr}\n")
-        elif self.platform == LibraryPlatform.Windows:
-            with open_script(Path(buildfolder) / "conanexport.ps1") as f:
-                f.write(f"conan export-pkg . {self.libname}/{self.target_name} -f {conanparamsstr}\n")
-
-    def write_conan_file_to(self, f: TextIO) -> None:
-        libsum = ",".join(
-            f'"{lib}"' for lib in itertools.chain(self.buildconfig.staticliblink, self.buildconfig.sharedliblink)
+            conan_compiler_type, conan_compiler = build.compiler_type_or_gcc, build.compiler
+        self.setCurrentConanBuildParameters(
+            build.buildtype, conan_compiler_type, conan_compiler, build.libcxx, arch, build.stdver
         )
 
-        f.write("from conans import ConanFile, tools\n")
-        # The class name must be a valid Python identifier; library names may contain hyphens.
-        classname = re.sub(r"\W", "_", self.libname)
-        f.write(f"class {classname}Conan(ConanFile):\n")
-        f.write(f'    name = "{self.libname}"\n')
-        f.write(f'    version = "{self.target_name}"\n')
-        f.write('    settings = "os", "compiler", "build_type", "arch", "stdver", "flagcollection"\n')
-        f.write(f'    description = "{self.buildconfig.description}"\n')
-        f.write(f'    url = "{self.buildconfig.url}"\n')
-        f.write('    license = "None"\n')
-        f.write('    author = "None"\n')
-        f.write("    topics = None\n")
-        f.write("    def package(self):\n")
-
+    def conan_package_lines(self) -> list[str]:
         if self.buildconfig.package_install:
-            f.write('        self.copy("*", src="../install", dst=".", keep_path=True)\n')
-        else:
-            for copy_line in self.buildconfig.copy_files:
-                f.write(f"        {copy_line}\n")
+            return ['self.copy("*", src="../install", dst=".", keep_path=True)']
 
-            for lib in self.buildconfig.staticliblink:
-                f.write(f'        self.copy("lib{lib}*.a", dst="lib", keep_path=False)\n')
+        static, shared = self.buildconfig.staticliblink, self.buildconfig.sharedliblink
+        return [
+            *self.buildconfig.copy_files,
+            *(f'self.copy("lib{lib}*.a", dst="lib", keep_path=False)' for lib in static),
+            *(f'self.copy("lib{lib}*.so*", dst="lib", keep_path=False)' for lib in shared),
+            *(f'self.copy("{lib}*.lib", dst="lib", keep_path=False)' for lib in static),
+            *(f'self.copy("{lib}*.dll*", dst="lib", keep_path=False)' for lib in shared),
+        ]
 
-            for lib in self.buildconfig.sharedliblink:
-                f.write(f'        self.copy("lib{lib}*.so*", dst="lib", keep_path=False)\n')
-
-            for lib in self.buildconfig.staticliblink:
-                f.write(f'        self.copy("{lib}*.lib", dst="lib", keep_path=False)\n')
-
-            for lib in self.buildconfig.sharedliblink:
-                f.write(f'        self.copy("{lib}*.dll*", dst="lib", keep_path=False)\n')
-
-        f.write("    def package_info(self):\n")
-        f.write(f"        self.cpp_info.libs = [{libsum}]\n")
-
-    def writeconanfile(self, buildfolder):
-        conanfile = Path(buildfolder) / "conanfile.py"
-        if conanfile.exists():
-            conanfile.unlink()
-        with (conanfile).open(mode="w", encoding="utf-8") as f:
-            self.write_conan_file_to(f)
+    def conan_package_info_lines(self) -> list[str]:
+        libs = ",".join(
+            f'"{lib}"' for lib in itertools.chain(self.buildconfig.staticliblink, self.buildconfig.sharedliblink)
+        )
+        return [f"self.cpp_info.libs = [{libs}]"]
 
     def countHeaders(self, buildfolder) -> int:
         headerfiles = []
@@ -1406,162 +1868,6 @@ class LibraryBuilder:
 
         return filesfound
 
-    def executeconanscript(self, buildfolder):
-        if self.platform == LibraryPlatform.Linux:
-            if subprocess.call(["./conanexport.sh"], cwd=buildfolder) == 0:
-                self.logger.info("Export succesful")
-                return BuildStatus.Ok
-            else:
-                return BuildStatus.Failed
-        elif self.platform == LibraryPlatform.Windows:
-            if subprocess.call(["pwsh", "./conanexport.ps1"], cwd=buildfolder) == 0:
-                self.logger.info("Export succesful")
-                return BuildStatus.Ok
-            else:
-                return BuildStatus.Failed
-
-    def executebuildscript(self, buildfolder):
-        try:
-            if self.platform == LibraryPlatform.Linux:
-                if subprocess.call(["./" + self.script_filename], cwd=buildfolder, timeout=build_timeout) == 0:
-                    self.logger.info(f"Build succeeded in {buildfolder}")
-                    return BuildStatus.Ok
-                else:
-                    self.logger.debug(f"Build failed in {buildfolder}")
-                    return BuildStatus.Failed
-            elif self.platform == LibraryPlatform.Windows:
-                if subprocess.call(["pwsh", "./" + self.script_filename], cwd=buildfolder, timeout=build_timeout) == 0:
-                    self.logger.info(f"Build succeeded in {buildfolder}")
-                    return BuildStatus.Ok
-                else:
-                    self.logger.debug(f"Build failed in {buildfolder}")
-                    return BuildStatus.Failed
-
-        except subprocess.TimeoutExpired:
-            self.logger.info(f"Build timed out and was killed ({buildfolder})")
-            return BuildStatus.TimedOut
-
-    def makebuildhash(
-        self, compiler, options, toolchain, buildos, buildtype, arch, stdver, stdlib, flagscombination, iteration
-    ):
-        flagsstr = "|".join(x for x in flagscombination)
-
-        self.logger.info(
-            f"Building {self.libname} {self.target_name} for [{compiler},{options},{toolchain},{buildos},{buildtype},{arch},{stdver},{stdlib},{flagsstr}]"
-        )
-
-        return compiler + "_" + str(iteration)
-
-    def _get_possible_builds(self) -> PossibleBuilds:
-        """Return the conan-server /search response for this (libname, target_name), cached."""
-        if self._possible_builds is None:
-            self._possible_builds = fetch_possible_builds(
-                self.libname,
-                self.target_name,
-                lambda url: resil_get(self.http_session, url, stream=False, timeout=_TIMEOUT),
-                self.logger,
-            )
-        return self._possible_builds
-
-    def get_conan_hash(self, buildfolder: str) -> str | None:
-        if self.install_context.dry_run:
-            return None
-        target = build_target_settings(self.current_buildparameters_obj)
-        return find_matching_package_id(self._get_possible_builds(), target)
-
-    def conanproxy_login(self):
-        url = f"{conanserver_url}/login"
-
-        login_body = defaultdict(lambda: [])
-        if os.environ.get("CONAN_PASSWORD"):
-            login_body["password"] = os.environ.get("CONAN_PASSWORD")
-        else:
-            try:
-                login_body["password"] = get_ssm_param("/compiler-explorer/conanpwd")
-            except botocore.exceptions.NoCredentialsError as exc:
-                raise RuntimeError(
-                    "No password found for conan server, setup AWS credentials to access the CE SSM, or set CONAN_PASSWORD environment variable"
-                ) from exc
-
-        request = resil_post(self.http_session, url, json_data=json.dumps(login_body))
-        if not request.ok:
-            self.logger.info(request.text)
-            raise PostFailure(f"Post failure for {url}: {request}")
-        else:
-            response = json.loads(request.content)
-            self.conanserverproxy_token = response["token"]
-
-    def save_build_logging(self, builtok, buildfolder, extralogtext):
-        if builtok == BuildStatus.Failed:
-            url = f"{conanserver_url}/buildfailed"
-        elif builtok == BuildStatus.Ok:
-            url = f"{conanserver_url}/buildsuccess"
-        elif builtok == BuildStatus.TimedOut:
-            url = f"{conanserver_url}/buildfailed"
-        else:
-            return
-
-        loggingfiles = []
-        loggingfiles += glob.glob(buildfolder + "/" + self.script_filename)
-        loggingfiles += glob.glob(buildfolder + "/cecmake*.txt")
-        loggingfiles += glob.glob(buildfolder + "/ceconfiglog.txt")
-        loggingfiles += glob.glob(buildfolder + "/cemake*.txt")
-        loggingfiles += glob.glob(buildfolder + "/ceinstall*.txt")
-
-        logging_data = ""
-        for logfile in loggingfiles:
-            logging_data += Path(logfile).read_text(encoding="utf-8")
-
-        if builtok == BuildStatus.TimedOut:
-            logging_data = logging_data + "\n\n" + "BUILD TIMED OUT!!"
-
-        buildparameters_copy = self.current_buildparameters_obj.copy()
-        buildparameters_copy["logging"] = logging_data + "\n\n" + extralogtext
-        commit_hash = self.get_commit_hash()
-        buildparameters_copy["commithash"] = commit_hash
-
-        if builtok == BuildStatus.Ok:
-            self.history.success(self.current_buildparameters_obj, commit_hash)
-        elif builtok != BuildStatus.Skipped:
-            self.history.failed(self.current_buildparameters_obj, commit_hash)
-
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.conanserverproxy_token}
-
-        result = resil_post(self.http_session, url, json_data=json.dumps(buildparameters_copy), headers=headers)
-
-        # Failed/TimedOut add a failure row server-side; Ok deletes one. Either way the cache is stale.
-        self._failed_builds = None
-
-        return result
-
-    def _get_annotations_bulk(self) -> AnnotationsBulk:
-        if self._annotations_bulk is None:
-            self._annotations_bulk = fetch_all_annotations(
-                self.libname,
-                self.target_name,
-                lambda url: resil_get(self.http_session, url, stream=False, timeout=_TIMEOUT),
-                self.logger,
-            )
-        return self._annotations_bulk
-
-    def get_build_annotations(self, buildfolder):
-        if buildfolder in self._annotations_cache:
-            self.logger.debug(f"Using cached annotations for {buildfolder}")
-            return self._annotations_cache[buildfolder]
-
-        conanhash = self.get_conan_hash(buildfolder)
-        if conanhash is None:
-            result = defaultdict(lambda: [])
-            self._annotations_cache[buildfolder] = result
-            return result
-
-        # Look up in the bulk-cached annotations dict; defensive copy because callers
-        # (set_as_uploaded) mutate the result before POSTing it back to the server.
-        bulk_entry = self._get_annotations_bulk().get(conanhash, {})
-        result = dict(bulk_entry) if bulk_entry else defaultdict(lambda: [])
-        self._annotations_cache[buildfolder] = result
-        return result
-
     def get_commit_hash(self) -> str:
         if self.current_commit_hash:
             return self.current_commit_hash
@@ -1588,45 +1894,15 @@ class LibraryBuilder:
 
         return self.current_commit_hash
 
-    def _get_failed_builds(self) -> FailedBuilds:
-        if self._failed_builds is None:
-            self._failed_builds = fetch_failed_builds(
-                self.libname,
-                self.target_name,
-                lambda url: resil_get(self.http_session, url, stream=False, timeout=_TIMEOUT),
-                self.logger,
-            )
-        return self._failed_builds
-
-    def has_failed_before(self):
-        return match_failed_build(self._get_failed_builds(), self.current_buildparameters_obj, self.get_commit_hash())
-
-    def is_already_uploaded(self, buildfolder):
-        annotations = self.get_build_annotations(buildfolder)
-
-        if "commithash" in annotations:
-            commithash = self.get_commit_hash()
-
-            return commithash == annotations["commithash"]
+    def save_build_logging(self, builtok, buildfolder, extralogtext):
+        if builtok == BuildStatus.Ok:
+            self.history.success(self.current_buildparameters_obj, self.get_commit_hash())
         else:
-            return False
+            self.history.failed(self.current_buildparameters_obj, self.get_commit_hash())
+        return self.post_build_result(builtok, buildfolder, extralogtext)
 
-    def set_as_uploaded(self, buildfolder):
-        # We need the conan package_id (a deterministic SHA from compiler+version+libcxx+arch+...)
-        # to PUT annotations against /annotations/{lib}/{ver}/{package_id}. get_conan_hash
-        # derives the id by querying the server's /search index, which only lists packages
-        # already on the server -- so for a freshly built package, we must upload first.
-        annotations = self.get_build_annotations(buildfolder)
-        if "commithash" not in annotations:
-            self.upload_builds()
-
-        conanhash = self.get_conan_hash(buildfolder)
-        if conanhash is None:
-            raise RuntimeError(f"Error determining conan hash in {buildfolder}")
-
-        self.logger.info(f"conanhash: {conanhash}")
-        annotations["commithash"] = self.get_commit_hash()
-
+    def describe_binaries(self, buildfolder) -> dict[str, Any]:
+        annotations: dict[str, Any] = {}
         for lib in itertools.chain(self.buildconfig.staticliblink, self.buildconfig.sharedliblink):
             lib_filepath = ""
             if os.path.exists(os.path.join(buildfolder, f"lib{lib}.a")):
@@ -1646,40 +1922,36 @@ class LibraryBuilder:
                     annotations["osabi"] = archinfo["obj_arch"]
                 else:
                     annotations["osabi"] = archinfo["elf_osabi"]
+        return annotations
 
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.conanserverproxy_token}
-
-        url = f"{conanserver_url}/annotations/{self.libname}/{self.target_name}/{conanhash}"
-        request = resil_post(self.http_session, url, json_data=json.dumps(annotations), headers=headers)
-        if not request.ok:
-            raise PostFailure(f"Post failure for {url}: {request}")
-
-        # We just wrote a new annotation server-side; the bulk cache is now stale.
-        self._annotations_bulk = None
-
-    def makebuildfor(
-        self,
-        compiler,
-        options,
-        exe,
-        compiler_type,
-        toolchain,
-        buildos,
-        buildtype,
-        arch,
-        stdver,
-        stdlib,
-        flagscombination,
-        ld_path,
-        staging: StagingDir,
-        compiler_props,
-        iteration,
-    ):
-        combined_hash = self.makebuildhash(
-            compiler, options, toolchain, buildos, buildtype, arch, stdver, stdlib, flagscombination, iteration
+    def has_failed_before(self):
+        commit_hash = self.get_commit_hash()
+        return match_failed_build(
+            self._get_failed_builds(),
+            self.current_buildparameters_obj,
+            commit_hash,
+            functools.partial(failed_on_recent_commit, self.sourcefolder, commit_hash),
         )
 
-        build_folder = os.path.join(staging.path, combined_hash)
+    def has_files_to_export(self, build_folder, install_folder, build: CompilerBuild) -> bool:
+        if not self.buildconfig.package_install:
+            return self.countValidLibraryBinaries(build_folder, build.arch, build.stdlib, build.is_msvc) != 0
+
+        if self.buildconfig.lib_type in ("headeronly", "cmake_built_headeronly"):
+            # No archive/shared object expected: validate the cmake-install
+            # tree by counting the headers it placed under include/.
+            self.logger.debug(f"{self.buildconfig.lib_type} library, no binaries to upload")
+            return self.countHeaders(Path(install_folder) / "include") != 0
+
+        return any(
+            self.countValidLibraryBinaries(Path(install_folder) / subdir, build.arch, build.stdlib, build.is_msvc) != 0
+            for subdir in ("lib", "bin")
+        )
+
+    def makebuildfor(self, build: CompilerBuild, staging: StagingDir, iteration: int) -> BuildStatus:
+        self.logger.info(f"Building {self.libname} {self.target_name} for [{build}]")
+
+        build_folder = os.path.join(staging.path, f"{build.compiler}_{iteration}")
         if os.path.exists(build_folder):
             shutil.rmtree(build_folder, ignore_errors=True)
         os.makedirs(build_folder, exist_ok=True)
@@ -1690,30 +1962,14 @@ class LibraryBuilder:
         install_folder = os.path.join(staging.path, "install")
         self.logger.debug(f"Installfolder: {install_folder}")
 
-        self.writebuildscript(
-            build_folder,
-            install_folder,
-            self.sourcefolder,
-            compiler,
-            options,
-            exe,
-            compiler_type,
-            toolchain,
-            buildos,
-            buildtype,
-            arch,
-            stdver,
-            stdlib,
-            flagscombination,
-            ld_path,
-            compiler_props,
-        )
+        self.writebuildscript(build_folder, install_folder, build)
         self.writeconanfile(build_folder)
         extralogtext = ""
 
         if not self.forcebuild and self.has_failed_before():
             self.logger.info("Build has failed before, not re-attempting")
             return BuildStatus.Skipped
+        is_retry = not self.forcebuild and self.has_failure_record()
 
         if self.is_already_uploaded(build_folder):
             self.logger.info("Build already uploaded")
@@ -1729,29 +1985,8 @@ class LibraryBuilder:
 
         build_status = self.executebuildscript(build_folder)
         if build_status == BuildStatus.Ok:
-            if self.buildconfig.package_install:
-                if self.buildconfig.lib_type in ("headeronly", "cmake_built_headeronly"):
-                    # No archive/shared object expected: validate the cmake-install
-                    # tree by counting the headers it placed under include/.
-                    self.logger.debug(f"{self.buildconfig.lib_type} library, no binaries to upload")
-                    filesfound = self.countHeaders(Path(install_folder) / "include")
-                else:
-                    filesfound = self.countValidLibraryBinaries(
-                        Path(install_folder) / "lib", arch, stdlib, compiler_type == "win32-vc"
-                    )
-                    filesfound = filesfound + self.countValidLibraryBinaries(
-                        Path(install_folder) / "bin", arch, stdlib, compiler_type == "win32-vc"
-                    )
-            else:
-                filesfound = self.countValidLibraryBinaries(build_folder, arch, stdlib, compiler_type == "win32-vc")
-
-            if filesfound != 0:
-                self.writeconanscript(build_folder)
-                if not self.install_context.dry_run:
-                    build_status = self.executeconanscript(build_folder)
-                    if build_status == BuildStatus.Ok:
-                        self.needs_uploading += 1
-                        self.set_as_uploaded(build_folder)
+            if self.has_files_to_export(build_folder, install_folder, build):
+                build_status = self.export_package(build_folder)
             else:
                 extralogtext = "No binaries found to export"
                 self.logger.info(extralogtext)
@@ -1761,37 +1996,17 @@ class LibraryBuilder:
             self.save_build_logging(build_status, build_folder, extralogtext)
 
         if build_status == BuildStatus.Ok:
-            if self.buildconfig.build_type == "cmake":
+            if self.buildconfig.build_type in ("cmake", "fpm"):
                 self.build_cleanup(build_folder)
             elif self.buildconfig.build_type == "make":
                 subprocess.call(["make", "clean"], cwd=build_folder)
 
+        if is_retry and build_status in (BuildStatus.Failed, BuildStatus.TimedOut):
+            # The run that first recorded this failure reported it. Only new failures should fail a run.
+            self.logger.info("Build failed again, as it did on an earlier commit: counting it as skipped")
+            return BuildStatus.Skipped
+
         return build_status
-
-    def build_cleanup(self, buildfolder):
-        if self.install_context.dry_run:
-            self.logger.info(f"Would remove directory {buildfolder} but in dry-run mode")
-        else:
-            shutil.rmtree(buildfolder, ignore_errors=True)
-            self.logger.info(f"Removing {buildfolder}")
-
-    def upload_builds(self):
-        if self.needs_uploading > 0:
-            if not self.install_context.dry_run:
-                self.logger.info("Uploading cached builds")
-                subprocess.check_call([
-                    "conan",
-                    "upload",
-                    f"{self.libname}/{self.target_name}",
-                    "--all",
-                    "-r=ceserver",
-                    "-c",
-                ])
-                self.logger.debug("Clearing cache to speed up next upload")
-                subprocess.check_call(["conan", "remove", "-f", f"{self.libname}/{self.target_name}"])
-            self.needs_uploading = 0
-            # Force re-fetch on next get_conan_hash so post-upload set_as_uploaded sees the new package.
-            self._possible_builds = None
 
     def get_compiler_type(self, compiler):
         compilerType = ""
@@ -1859,18 +2074,55 @@ class LibraryBuilder:
 
         return True
 
+    def stdlibs_for(self, compiler: str) -> list[str]:
+        """The standard libraries to build for with this compiler, or none if it can't use the one the library needs."""
+        needed = self.buildconfig.build_fixed_stdlib
+        fixed = self.getStdLibFromOptions(self.compilerprops[compiler]["options"])
+        if needed and fixed and needed != fixed:
+            return []
+        if self.buildconfig.lib_type == "cshared" or compiler in disable_clang_libcpp:
+            return [""]
+        if fixed:
+            return [fixed]
+        if needed:
+            return [""] if needed == "libstdc++" else [needed]
+        return ["", "libc++"] if self.get_compiler_type(compiler) == "clang" else [""]
+
+    def archs_for(self, compiler: str, archs: list[str], buildfor: str) -> list[str]:
+        """Which of `archs` to build for with this compiler, or none if it can't target the one the library needs.
+
+        [""] means the default target of a compiler that isn't for x86.
+        """
+        if compiler in disable_clang_32bit:
+            return ["x86_64"]
+
+        fixed_arch = self.buildconfig.build_fixed_arch
+        if fixed_arch:
+            if not self.can_target(compiler, fixed_arch):
+                self.logger.debug(f"Compiler {compiler} does not support fixed arch {fixed_arch}")
+                return []
+            archs = [fixed_arch]
+
+        if self.can_target(compiler, "x86"):
+            # An msvc compiler has only one target.
+            return ["x86"] if self.get_compiler_type(compiler) == "win32-vc" else archs
+        if self.can_target(compiler, "x86_64"):
+            return ["x86"] if buildfor == "onlyx86" else ["x86_64"]
+        return [""]
+
+    def can_target(self, compiler: str, arch: str) -> bool:
+        props = self.compilerprops[compiler]
+        return self.does_compiler_support(
+            props["exe"], self.get_compiler_type(compiler), arch, props["options"], props["ldPath"]
+        )
+
     def makebuild(self, buildfor):
         builds_failed = 0
         builds_succeeded = 0
         builds_skipped = 0
         checkcompiler = ""
 
-        build_supported_os = [self.platform.value]
-        build_supported_buildtype = ["Debug"]
-        build_supported_arch = ["x86_64", "x86"]
-        build_supported_stdver = [""]
-        build_supported_stdlib = ["", "libc++"]
-        build_supported_flagscollection = [[""]]
+        supported_archs = self.supported_archs
 
         if buildfor:
             self.forcebuild = True
@@ -1889,7 +2141,7 @@ class LibraryBuilder:
                 )
                 if checkcompiler not in self.compilerprops:
                     self.logger.error(f"Unknown compiler {checkcompiler}")
-                build_supported_arch = [""]
+                supported_archs = [""]
             else:
                 self.logger.info("Header-only library, no need to build")
                 return [builds_succeeded, 1, builds_failed]
@@ -1902,10 +2154,10 @@ class LibraryBuilder:
         elif buildfor == "nonx86":
             self.forcebuild = True
             checkcompiler = ""
-        elif buildfor == "onlyx86":
+        elif buildfor == "onlyx86" and "x86" in self.supported_archs:
             self.forcebuild = True
             checkcompiler = ""
-            build_supported_arch = ["x86"]
+            supported_archs = ["x86"]
         elif buildfor == "allclang" or buildfor == "allicc" or buildfor == "allgcc" or buildfor == "forceall":
             self.forcebuild = True
             checkcompiler = ""
@@ -1923,141 +2175,38 @@ class LibraryBuilder:
                 self.logger.debug(f"Skipping {compiler}")
                 continue
 
-            compilerType = self.get_compiler_type(compiler)
-            is_msvc = compilerType == "win32-vc"
-
-            exe = self.compilerprops[compiler]["exe"]
-
-            options = self.compilerprops[compiler]["options"]
-
-            toolchain = self.getToolchainPathFromOptions(options)
-            fixedStdver = self.getStdVerFromOptions(options)
-            fixedStdlib = self.getStdLibFromOptions(options)
-
-            if not toolchain:
-                toolchain = str(os.path.abspath(Path(exe).parent / ".."))
-
-            if (
-                self.buildconfig.build_fixed_stdlib
-                and fixedStdlib
-                and self.buildconfig.build_fixed_stdlib != fixedStdlib
-            ):
+            stdlibs = self.stdlibs_for(compiler)
+            if not stdlibs:
                 continue
-
-            stdlibs = [""]
-            if self.buildconfig.lib_type != "cshared":
-                if compiler in disable_clang_libcpp:
-                    stdlibs = [""]
-                elif fixedStdlib:
-                    self.logger.debug(f"Fixed stdlib {fixedStdlib}")
-                    stdlibs = [fixedStdlib]
-                else:
-                    if self.buildconfig.build_fixed_stdlib:
-                        if self.buildconfig.build_fixed_stdlib != "libstdc++":
-                            stdlibs = [self.buildconfig.build_fixed_stdlib]
-                    else:
-                        if not compilerType:
-                            self.logger.debug("Gcc-like compiler")
-                        elif compilerType == "clang":
-                            self.logger.debug("Clang-like compiler")
-                            stdlibs = build_supported_stdlib
-                        else:
-                            self.logger.debug("Some other compiler")
-
-            archs = build_supported_arch
-
-            if compiler in disable_clang_32bit:
-                archs = ["x86_64"]
-            else:
-                if self.buildconfig.build_fixed_arch:
-                    if not self.does_compiler_support(
-                        exe,
-                        compilerType,
-                        self.buildconfig.build_fixed_arch,
-                        self.compilerprops[compiler]["options"],
-                        self.compilerprops[compiler]["ldPath"],
-                    ):
-                        self.logger.debug(
-                            f"Compiler {compiler} does not support fixed arch {self.buildconfig.build_fixed_arch}"
-                        )
-                        continue
-                    else:
-                        archs = [self.buildconfig.build_fixed_arch]
-
-                if is_msvc:
-                    # msvc can only do 1 architecture, so no need to try things it doesn't support
-                    if self.does_compiler_support_x86(
-                        exe,
-                        compilerType,
-                        self.compilerprops[compiler]["options"],
-                        self.compilerprops[compiler]["ldPath"],
-                    ):
-                        archs = ["x86"]
-                    elif self.does_compiler_support_amd64(
-                        exe,
-                        compilerType,
-                        self.compilerprops[compiler]["options"],
-                        self.compilerprops[compiler]["ldPath"],
-                    ):
-                        archs = ["x86_64"]
-
-                        if buildfor == "onlyx86":
-                            archs = ["x86"]
-                    else:
-                        archs = [""]
-                else:
-                    if not self.does_compiler_support_x86(
-                        exe,
-                        compilerType,
-                        self.compilerprops[compiler]["options"],
-                        self.compilerprops[compiler]["ldPath"],
-                    ):
-                        if self.does_compiler_support_amd64(
-                            exe,
-                            compilerType,
-                            self.compilerprops[compiler]["options"],
-                            self.compilerprops[compiler]["ldPath"],
-                        ):
-                            archs = ["x86_64"]
-
-                            if buildfor == "onlyx86":
-                                archs = ["x86"]
-                        else:
-                            archs = [""]
-
+            archs = self.archs_for(compiler, supported_archs, buildfor)
+            if not archs:
+                continue
             if buildfor == "nonx86" and archs[0]:
                 continue
             if buildfor == "onlyx86" and not archs[0]:
                 continue
 
-            stdvers = build_supported_stdver
-            if fixedStdver:
-                stdvers = [fixedStdver]
+            props = self.compilerprops[compiler]
+            compiler_type = self.get_compiler_type(compiler)
+            toolchain = self.getToolchainPathFromOptions(props["options"])
+            if not toolchain:
+                toolchain = str(os.path.abspath(Path(props["exe"]).parent / ".."))
+            stdver = self.getStdVerFromOptions(props["options"]) or ""
 
             # Use Release build type for MSVC compilers on Windows
-            buildtypes = build_supported_buildtype
-            if is_msvc and self.platform == LibraryPlatform.Windows:
+            buildtypes = self.buildconfig.build_types
+            if compiler_type == "win32-vc" and self.platform == LibraryPlatform.Windows:
                 buildtypes = ["Release"]
 
-            iteration = 0
-            for args in itertools.product(
-                build_supported_os, buildtypes, archs, stdvers, stdlibs, build_supported_flagscollection
-            ):
-                iteration += 1
+            for iteration, (buildtype, arch, stdlib) in enumerate(itertools.product(buildtypes, archs, stdlibs), 1):
+                build = CompilerBuild(compiler, compiler_type, props, toolchain, buildtype, arch, stdver, stdlib)
                 try:
+                    if not self.can_link_runtime(compiler, arch, stdlib):
+                        self.logger.info(f"Skipping {compiler} {arch} {stdlib}: it cannot link a program for them")
+                        builds_skipped = builds_skipped + 1
+                        continue
                     with self.install_context.new_staging_dir() as staging:
-                        buildstatus = self.makebuildfor(
-                            compiler,
-                            options,
-                            exe,
-                            compilerType,
-                            toolchain,
-                            *args,
-                            self.compilerprops[compiler]["ldPath"],
-                            staging,
-                            self.compilerprops[compiler],
-                            iteration,
-                        )
+                        buildstatus = self.makebuildfor(build, staging, iteration)
                         if buildstatus == BuildStatus.Ok:
                             builds_succeeded = builds_succeeded + 1
                         elif buildstatus == BuildStatus.Skipped:
@@ -2067,7 +2216,7 @@ class LibraryBuilder:
                 except Exception:
                     # Broad catch is intentional: one bad combination (e.g. conan rejecting a setting)
                     # must not abort the rest of the batch.
-                    self.logger.exception(f"Build of {compiler} {args} failed with an unexpected exception")
+                    self.logger.exception(f"Build of [{build}] failed with an unexpected exception")
                     builds_failed = builds_failed + 1
 
             if builds_succeeded > 0:

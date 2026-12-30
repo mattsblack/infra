@@ -53,13 +53,13 @@ This repository has extensive documentation in the `docs/` directory. Before mak
 
 ## Code Style Guidelines
 
-- Python formatting: Black with 120 char line length
+- Python formatting: ruff with 120 char line length
 - Use type hints for Python code (mypy for validation)
   - Use modern Python 3.9+ typing syntax: `list[str]`, `dict[str, Any]`, `str | None` instead of `Optional[str]`
   - Only import `Any` from `typing` module when needed; use built-in types otherwise
   - Union types: use `X | Y` syntax instead of `Union[X, Y]`
 - Follow shell best practices (shellcheck enforced)
-- No unused imports or variables (autoflake enforced)
+- No unused imports or variables (ruff enforced)
 - Error handling: Use appropriate error classes and logging
 - Write unit tests for new functionality (required for all new code)
 - Design code to be testable: prefer pure functions and clear interfaces
@@ -75,6 +75,9 @@ This repository has extensive documentation in the `docs/` directory. Before mak
 
 - When changing terraform .tf files, always run `terraform fmt` and `terraform validate` before committing (from the terraform directory)
 - There are two roots: `terraform/` (AWS) and `terraform/grafana/` (Grafana Cloud: alert rules, contact points, dashboards; separate state). See `docs/grafana_terraform.md` before touching the latter
+- Some more sensitive configuration lives in a private sister repository, `compiler-explorer/ce-security`, with
+  its own terraform roots and state (for example the SSO users behind `terraform/sso.tf`). If something seems to be
+  missing from this repository's terraform, look there before concluding it is unmanaged
 
 ## Testing Guidelines
 
@@ -102,28 +105,21 @@ The CE Router system supports automatic overflow of large compilation requests t
 
 - **S3 Bucket**: `temp-storage.godbolt.org` (shared across all environments)
 - **Message Storage**: Path pattern `sqs-overflow/{environment}/{timestamp}/{guid}.json`
-- **Automatic Cleanup**: Messages deleted after 1 day (configurable via `sqs_overflow_retention_days` variable)
+- **Automatic Cleanup**: Messages deleted after `temp_storage_retention_days` (`terraform/variables_temp_storage.tf`)
 - **Server-side Encryption**: AES256 encryption enabled
 
 ### Environment Variables
 
-Configure via SSM parameters:
+ce-router reads these (each also has a command-line flag). Nothing sets them today, so the defaults apply:
 
-- `SQS_MAX_MESSAGE_SIZE`: Maximum message size before overflow (bytes)
+- `SQS_MAX_MESSAGE_SIZE`: Maximum message size before overflow, in bytes (default: 262144)
 - `S3_OVERFLOW_BUCKET`: S3 bucket name (default: temp-storage.godbolt.org)
 - `S3_OVERFLOW_KEY_PREFIX`: S3 key prefix (default: sqs-overflow/)
 
 ### IAM Permissions
 
-The overflow system grants appropriate S3 permissions to:
-- CE Router instances (write overflow messages)
-- CE instances (read overflow messages)
-- Lambda functions (read/write overflow messages)
-
-### Monitoring
-
-- CloudWatch metric `SQSOverflowMessages` tracks overflow usage
-- CloudWatch alarm triggers when more than 100 messages overflow in 5 minutes
+`terraform/temp_storage.tf` gives the CE Router instances (which write overflow messages) and the Linux and Windows CE
+instances (which read them) access to that prefix.
 
 ## Instance Management
 
@@ -187,6 +183,7 @@ The `ce win-runner` command group manages the Windows runner instance (CEWinRunn
 - **`ce win-runner exec REMOTE_CMD`** - Execute a command on the Windows runner
 - **`ce win-runner discovery`** - Run compiler discovery on the Windows runner
 - **`ce win-runner uploaddiscovery winprod|winstaging VERSION`** - Download, validate, and upload discovery JSON to S3
+- **`ce win-runner promote VERSION`** - Copy a winstaging discovery to winprod
 
 There is deliberately no `pull`: `init/start.ps1` blocks outbound traffic to everything but a pinned allowlist, so github is unreachable on a running instance. Restart it to pick up infra changes.
 
@@ -199,7 +196,7 @@ See `docs/windows_architecture.md` for how discovery fits into a Windows deploym
 The CLI system (`bin/ce`) uses Click framework with a modular command structure:
 
 - **Entry point**: `bin/ce` (shell script) → `bin/lib/ce.py` (Python entry)
-- **Main CLI**: `bin/lib/ce_install.py` - defines the root CLI group and imports all command modules
+- **Main CLI**: `bin/lib/cli/cli.py` defines the root `ce` group, and `bin/lib/cli/__init__.py` imports all command modules. (`bin/ce_install` is a separate CLI, in `bin/lib/ce_install.py`)
 - **Command modules**: Located in `bin/lib/cli/` directory
   - Each module defines commands using `@cli.command()` or command groups using `@cli.group()`
   - Commands are auto-discovered by importing all Python files in the CLI directory
@@ -237,6 +234,8 @@ The admin instance runs fish as its default shell, so `ce` is not in its path. U
 bin/ce admin exec /home/ubuntu/infra/bin/ce conan restart
 ```
 
+`ce admin run '<command>'` does the same without ssh, and logs the command and its output. An AI agent's command waits until a maintainer presses Approve on Discord; read `docs/admin_run.md` first.
+
 Compiler installs on the admin node need sudo (`sudo ./bin/ce_install install ...`); see `docs/installing_compilers.md`.
 
 After restarting the conan proxy, wait ~10 seconds before making requests to it -- it returns 502 while starting up.
@@ -251,7 +250,8 @@ The `ce workflows` command group provides functionality to trigger GitHub Action
   - Uses defaults: staging environment, main branch
   - Override with `--environment`, `--branch`, `--skip-remote-checks`
   - Use `--wait` to wait for workflow completion
-  - Example: `ce workflows run-discovery gh-12345 --environment prod --wait`
+  - Never run it for prod: a prod deploy copies staging's discovery (`--promote-discovery`)
+  - Example: `ce workflows run-discovery gh-12345 --wait`
 
 - **`ce workflows run-gpu-discovery BUILDNUMBER`** - Trigger GPU compiler discovery workflow in infra repo
   - Always targets the GPU environment
@@ -259,16 +259,27 @@ The `ce workflows` command group provides functionality to trigger GitHub Action
   - Use `--wait` to wait for workflow completion
   - Example: `ce workflows run-gpu-discovery gh-12345 --wait`
 
-- **`ce workflows deploy-win BUILDNUMBER`** - Trigger Windows deployment in main compiler-explorer repo
-  - Uses defaults: main branch
-  - Override with `--branch`
+- **`ce workflows deploy-win BUILDNUMBER`** - Build the Windows package of a build, in the main compiler-explorer repo. Deploying it comes afterwards: see `docs/windows_architecture.md`
   - Use `--wait` to wait for workflow completion
-  - Example: `ce workflows deploy-win gh-12345 --branch release --wait`
+  - Example: `ce workflows deploy-win gh-12345 --wait`
 
 - **`ce workflows run REPO WORKFLOW [OPTIONS]`** - Generic workflow trigger for any CE repository
   - Pass parameters with `-f name=value` or `--field name=value`
   - Use `--wait` to wait for workflow completion
-  - Example: `ce workflows run compiler-explorer deploy-win.yml -f buildnumber=gh-12345 -f branch=main --wait`
+  - Example: `ce workflows run compiler-explorer deploy-win.yml -f buildnumber=gh-12345 --wait`
+
+- **`ce workflows dispatch REPO WORKFLOW`** - Start a workflow on main as the compiler-explorer-bot GitHub App
+  - Needs no gh login, only the app credentials in SSM
+  - `crontab.admin` uses it to start our scheduled workflows on time, since GitHub's `schedule` trigger fires hours late (#2859)
+  - Example: `ce workflows dispatch infra consolidate.yml`
+
+- **`ce workflows report-failures`** - Post to Discord any runs started by our bots that failed in the last day
+  - `crontab.admin` runs it daily, because GitHub tells nobody when a bot's run fails; it posts nothing if nothing failed
+  - Use `--dry-run` to print the message instead
+
+Jobs that run directly from the admin crontabs go through `bin/cron_job`, which posts to the same Discord channel if one
+fails. `ce admin log --since 1d --no-follow` shows the end of its output, and all of it is in `~/cron-logs` on the admin
+node (`/root/cron-logs` for root's jobs).
 
 - **`ce workflows list`** - List available workflows across repositories
 
@@ -318,7 +329,8 @@ controls for the CE Router system:
 
 - **`ce ce-router restart`** - Restart the `ce-router` service on all instances
   - Note this briefly interrupts service on single-instance environments (beta, staging)
-  - The restart installs the latest GitHub release; the command waits for each router to report healthy, then shows the installed version and flags any router not on the latest release
+  - The restart installs the latest GitHub release; the command waits for each router to report healthy, then shows the installed version and flags any router not on the latest release, exiting with an error unless every router is healthy, connected and on that release. It does nothing if it can't look that release up
+  - For staging and beta, the "Release operations" workflow (`release.yml`) does it with the action `router-restart`; never restart prod's routers, refresh them
 
 - **`ce ce-router exec_all REMOTE_CMD`** - Execute commands on all CE Router instances
   - Runs the specified command on all CE Router instances in the current environment
@@ -340,27 +352,26 @@ controls for the CE Router system:
   - Example: `ce --env prod ce-router refresh`
   - Example: `ce --env prod ce-router refresh --min-healthy-percent 90`
 
-- **`ce ce-router disable ENVIRONMENT`** - Disable CE Router ALB routing for an environment
+- **`ce ce-router disable -e ENVIRONMENT`** - Disable CE Router ALB routing for an environment
   - Immediately stops routing compilation requests through CE Router
-  - Falls back to legacy instance-based routing within seconds
+  - Requests then go straight to the environment's instances, within seconds
   - Environments: beta, staging, prod
   - Use `--skip-confirmation` to skip confirmation prompt
-  - Example: `ce ce-router disable beta`
+  - Example: `ce ce-router disable -e beta`
 
-- **`ce ce-router enable ENVIRONMENT`** - Re-enable CE Router ALB routing for an environment
+- **`ce ce-router enable -e ENVIRONMENT`** - Re-enable CE Router ALB routing for an environment
   - Restores routing of compilation requests through CE Router
   - Takes effect immediately after ALB rule modification
   - Use `--skip-confirmation` to skip confirmation prompt
-  - Example: `ce ce-router enable beta`
+  - Example: `ce ce-router enable -e beta`
 
-- **`ce ce-router status [ENVIRONMENT]`** - Show current status of CE Router ALB routing
+- **`ce ce-router status`** - Show current status of CE Router ALB routing for every environment
   - Shows actual ALB listener rule state (not Terraform configuration)
   - Status indicators:
-    - 🟢 ENABLED: CE Router routing active
-    - 🚨 KILLSWITCH ACTIVE: Using instance routing
-    - 🔴 NOT_FOUND: No ALB rule exists
-  - Without environment argument, shows status for all environments
-  - Example: `ce ce-router status` or `ce ce-router status prod`
+    - 🟢 ACTIVE: CE Router routing active
+    - 🔴 DISABLED: requests go straight to the instances
+    - 🟡 UNKNOWN: the rule's path patterns aren't recognised
+  - Example: `ce ce-router status`
 
 ### Version Management
 
@@ -385,16 +396,16 @@ This performs a rolling update, launching new instances with the latest CE Route
 
 ### Usage Scenarios
 
-**Emergency Response**: Use killswitch when Lambda compilation system is experiencing issues:
+**Emergency Response**: Use the killswitch when the CE Routers are having problems:
 ```bash
 # Disable CE Router routing for production
-ce ce-router disable prod
+ce ce-router disable -e prod
 
 # Check status across all environments
 ce ce-router status
 
 # Re-enable when issues are resolved
-ce ce-router enable prod
+ce ce-router enable -e prod
 ```
 
 ### Technical Details
@@ -418,7 +429,6 @@ The `ce compiler-routing` command group provides functionality to manage compile
 
 - **`ce compiler-routing status`** - Show current compiler routing table statistics
   - Displays total compilers, environments, routing types, and queue distribution
-  - Example output shows prod (queue routing) vs winprod (URL routing)
 
 - **`ce compiler-routing lookup COMPILER_ID`** - Look up routing assignment for a specific compiler
   - Shows environment, routing type (queue/url), and target (queue name or URL)
@@ -441,13 +451,12 @@ The `ce compiler-routing` command group provides functionality to manage compile
 
 - **Environment Isolation**: Uses composite keys (e.g., `prod#gcc-trunk`) to prevent cross-environment conflicts
 - **Hybrid Routing**: Supports both SQS queue routing and direct URL forwarding based on environment configuration
-- **Backward Compatibility**: Legacy entries are supported during transition period
 - **Multi-Environment Support**: Single DynamoDB table serves all environments (prod, staging, beta, winprod, etc.)
 
 ### Routing Strategies by Environment
 
-- **Queue Environments**: prod, staging, beta → Route to SQS queues
-- **URL Environments**: winprod, winstaging, wintest, gpu, aarch64prod, aarch64staging, runner → Forward directly to environment URLs
+- **Queue Environments**: prod, staging, beta, winprod, winstaging, wintest, gpu → Route to SQS queues. A row for a remote compiler names its environment in `queueEnvironment`, and the router uses that environment's active colour
+- **URL Environments**: aarch64prod, aarch64staging, profileprod, profilestaging, runner → Forward directly to environment URLs
 
 ## Go Standard Library Management
 
@@ -455,9 +464,9 @@ The `ce compiler-routing` command group provides functionality to manage compile
 
 When installing Go compilers using the `go` installer type (configured in `bin/yaml/go.yaml`), the standard library is automatically built during the staging phase:
 
-- Default architectures: `linux/amd64`, `linux/arm64`
+- Default architectures: `linux/amd64`, `linux/arm`, `linux/arm64`
 - Cache directory: `<go-installation>/cache`
-- Marker files: `.built_linux_amd64`, `.built_linux_arm64` (stored in cache directory)
+- Marker files: one for each architecture, such as `.built_linux_amd64` (stored in cache directory)
 - Controlled by YAML properties:
   - `build_stdlib: true/false` - Enable/disable automatic building (default: true)
   - `build_stdlib_archs: [...]` - List of architectures to build
@@ -477,7 +486,7 @@ Compiler and library usage are already computed weekly (`ce compiler-stats updat
 - https://compiler-explorer.s3.amazonaws.com/public/compiler_usage.csv
 - https://compiler-explorer.s3.amazonaws.com/public/library_usage.csv
 
-Read these first; they need no credentials and conan.compiler-explorer.com renders them. Use Athena only for questions they cannot answer. The molty IAM user queries through the `molty` workgroup, which caps each query's scan and writes results under `athena-results/molty/`. Prefer `compile_stats`, which is partitioned by date, and always filter on its partition columns; `alb_logs`, `cloudfront_logs`, `cloudtrail_logs...` and `stats` are unpartitioned, so every query against them scans the whole prefix.
+Read these first; they need no credentials and conan.compiler-explorer.com renders them. Use Athena only for questions they cannot answer. AI agents query through the `molty` workgroup, which caps each query's scan and writes results under `athena-results/molty/`. Prefer `compile_stats`, which is partitioned by date, and always filter on its partition columns; `alb_logs`, `cloudfront_logs`, `cloudtrail_logs...` and `stats` are unpartitioned, so every query against them scans the whole prefix.
 
 ## AWS Integration Pattern
 
@@ -564,8 +573,9 @@ my_client.some_method()  # Client is initialized on first use
 The codebase supports multiple environments defined in `lib/env.py`:
 - `PROD`, `BETA`, `STAGING` - Main environments
 - `GPU`, `GPU_RUNNER`, `RUNNER` - Specialized environments
-- `WINPROD`, `WINSTAGING`, `WINTEST` - Windows environments
+- `WINPROD`, `WINSTAGING`, `WINTEST`, `WINRUNNER` - Windows environments
 - `AARCH64PROD`, `AARCH64STAGING` - ARM environments
+- `PROFILEPROD`, `PROFILESTAGING` - dedicated benchmark execution workers (c8i, one thread per core)
 
 Each environment has properties like `keep_builds`, `is_windows`, `is_prod`, etc.
 
@@ -607,9 +617,9 @@ After successful deployment, the system automatically runs `compiler-routing upd
 The blue-green deployment system uses color-specific SQS queues to prevent queue consumption overlap:
 
 - **Instance Color Detection**: Instances automatically detect their color from EC2 instance tags (`Color` tag)
-- **Startup Parameter Passing**: `init/start.sh` and `start.ps1` pass `--instance-color` to Node.js when color is detected
+- **Startup Parameter Passing**: `init/start.sh` and `init/start.ps1` pass `--instance-color` to Node.js when color is detected
 - **Queue Separation**: Blue instances consume from blue queues, green instances consume from green queues
-- **Lambda Routing**: Compilation Lambda routes requests to the active color's queue based on SSM parameter
+- **Router**: ce-router sends requests to the active color's queue, which it reads from an SSM parameter
 
 ### GitHub Notification System
 

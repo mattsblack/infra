@@ -4,11 +4,14 @@ import json
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 
 import click
 
 from lib.cli import cli
 from lib.env import Config
+from lib.github_app import dispatch_workflow, get_github_app_token
+from lib.workflow_failures import failed_bot_runs, failure_message, post_alert
 
 
 @cli.group()
@@ -30,30 +33,48 @@ def run_generic(cfg: Config, repo: str, workflow: str, field: tuple, dry_run: bo
     WORKFLOW: Workflow file name (e.g., 'deploy-win.yml')
 
     Example:
-        ce workflows run compiler-explorer deploy-win.yml -f buildnumber=gh-12345 -f branch=main
+        ce workflows run compiler-explorer deploy-win.yml -f buildnumber=gh-12345
     """
-    cmd = ["gh", "workflow", "run", workflow]
+    _trigger_workflow(repo, workflow, list(field), dry_run, wait, f"Triggering workflow {workflow} in {repo}")
 
-    for f in field:
-        cmd.extend(["--field", f])
 
-    cmd.extend(["-R", f"github.com/compiler-explorer/{repo}"])
+@workflows.command("dispatch")
+@click.argument("repo")
+@click.argument("workflow")
+def dispatch(repo: str, workflow: str):
+    """Start WORKFLOW in REPO on main as the compiler-explorer-bot GitHub App.
 
-    if dry_run:
-        print(" ".join(cmd))
-    else:
-        print(f"Triggering workflow {workflow} in {repo}")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stdout:
-                print(result.stdout)
-            print("Workflow triggered successfully")
+    The admin crontab uses this to start the nightly workflows on time, as GitHub's own
+    `schedule` trigger can fire many hours late (#2859). Needs no gh login, only the
+    app credentials in SSM.
 
-            if wait:
-                wait_for_workflow_completion(repo, workflow)
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
+    Example:
+        ce workflows dispatch infra install-nightly-compilers.yaml
+    """
+    dispatch_workflow(get_github_app_token(), repo, workflow)
+    print(f"Dispatched {workflow} in {repo}")
+
+
+@workflows.command("report-failures")
+@click.option("--dry-run", is_flag=True, help="Print the message instead of posting it")
+def report_failures(dry_run: bool):
+    """Post to Discord any runs started by our bots that failed in the last day.
+
+    GitHub emails the person who started a run when it fails, but nobody hears about a bot's.
+    The admin crontab runs this daily. It posts nothing if nothing failed.
+    """
+    # Whole hours, so that each day's report starts exactly where the last one ended
+    until = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    since = until - timedelta(days=1)
+    token = get_github_app_token()
+    runs = [run for repo in ("infra", "compiler-workflows") for run in failed_bot_runs(token, repo, since, until)]
+    if not runs:
+        print("Nothing failed")
+        return
+    message = failure_message(runs)
+    print(message)
+    if not dry_run:
+        post_alert(message)
 
 
 @workflows.command("run-discovery")
@@ -82,39 +103,17 @@ def run_discovery(
 
     BUILDNUMBER: The build number for discovery (e.g., gh-12345)
     """
-    cmd = [
-        "gh",
-        "workflow",
-        "run",
-        "compiler-discovery.yml",
-        "--field",
-        f"environment={environment}",
-        "--field",
-        f"branch={branch}",
-        "--field",
-        f"buildnumber={buildnumber}",
-    ]
-
+    fields = [f"environment={environment}", f"branch={branch}", f"buildnumber={buildnumber}"]
     if skip_remote_checks:
-        cmd.extend(["--field", f"skip_remote_checks={skip_remote_checks}"])
-
-    cmd.extend(["-R", "github.com/compiler-explorer/infra"])
-
-    if dry_run:
-        print(" ".join(cmd))
-    else:
-        print(f"Triggering compiler discovery for {environment} environment, branch {branch}, build {buildnumber}")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stdout:
-                print(result.stdout)
-            print("Workflow triggered successfully")
-
-            if wait:
-                wait_for_workflow_completion("infra", "compiler-discovery.yml")
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
+        fields.append(f"skip_remote_checks={skip_remote_checks}")
+    _trigger_workflow(
+        "infra",
+        "compiler-discovery.yml",
+        fields,
+        dry_run,
+        wait,
+        f"Triggering compiler discovery for {environment} environment, branch {branch}, build {buildnumber}",
+    )
 
 
 @workflows.command("run-gpu-discovery")
@@ -134,34 +133,14 @@ def run_gpu_discovery(
 
     BUILDNUMBER: The build number for discovery (e.g., gh-12345)
     """
-    cmd = [
-        "gh",
-        "workflow",
-        "run",
+    _trigger_workflow(
+        "infra",
         "gpu-compiler-discovery.yml",
-        "--field",
-        f"branch={branch}",
-        "--field",
-        f"buildnumber={buildnumber}",
-        "-R",
-        "github.com/compiler-explorer/infra",
-    ]
-
-    if dry_run:
-        print(" ".join(cmd))
-    else:
-        print(f"Triggering GPU compiler discovery, branch {branch}, build {buildnumber}")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stdout:
-                print(result.stdout)
-            print("Workflow triggered successfully")
-
-            if wait:
-                wait_for_workflow_completion("infra", "gpu-compiler-discovery.yml")
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
+        [f"branch={branch}", f"buildnumber={buildnumber}"],
+        dry_run,
+        wait,
+        f"Triggering GPU compiler discovery, branch {branch}, build {buildnumber}",
+    )
 
 
 @workflows.command("run-win-discovery")
@@ -188,77 +167,34 @@ def run_win_discovery(
 
     BUILDNUMBER: The build number for discovery (e.g., gh-12345)
     """
-    cmd = [
-        "gh",
-        "workflow",
-        "run",
+    _trigger_workflow(
+        "infra",
         "win-compiler-discovery.yml",
-        "--field",
-        f"environment={environment}",
-        "--field",
-        f"branch={branch}",
-        "--field",
-        f"buildnumber={buildnumber}",
-        "-R",
-        "github.com/compiler-explorer/infra",
-    ]
-
-    if dry_run:
-        print(" ".join(cmd))
-    else:
-        print(f"Triggering Windows compiler discovery for {environment}, branch {branch}, build {buildnumber}")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stdout:
-                print(result.stdout)
-            print("Workflow triggered successfully")
-
-            if wait:
-                wait_for_workflow_completion("infra", "win-compiler-discovery.yml")
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
+        [f"environment={environment}", f"branch={branch}", f"buildnumber={buildnumber}"],
+        dry_run,
+        wait,
+        f"Triggering Windows compiler discovery for {environment}, branch {branch}, build {buildnumber}",
+    )
 
 
 @workflows.command("deploy-win")
 @click.argument("buildnumber")
-@click.option("--branch", default="main", help="Branch to deploy (default: main)")
 @click.option("--dry-run", is_flag=True, help="Print the command without executing")
 @click.option("--wait", is_flag=True, help="Wait for workflow to complete")
 @click.pass_obj
-def deploy_win(cfg: Config, buildnumber: str, branch: str, dry_run: bool, wait: bool):
+def deploy_win(cfg: Config, buildnumber: str, dry_run: bool, wait: bool):
     """Trigger Windows deployment in the main compiler-explorer repository.
 
     BUILDNUMBER: The build number to deploy (e.g., gh-12345)
     """
-    cmd = [
-        "gh",
-        "workflow",
-        "run",
+    _trigger_workflow(
+        "compiler-explorer",
         "deploy-win.yml",
-        "--field",
-        f"buildnumber={buildnumber}",
-        "--field",
-        f"branch={branch}",
-        "-R",
-        "github.com/compiler-explorer/compiler-explorer",
-    ]
-
-    if dry_run:
-        print(" ".join(cmd))
-    else:
-        print(f"Triggering Windows deployment for build {buildnumber}, branch {branch}")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stdout:
-                print(result.stdout)
-            print("Workflow triggered successfully")
-
-            if wait:
-                wait_for_workflow_completion("compiler-explorer", "deploy-win.yml")
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
+        [f"buildnumber={buildnumber}"],
+        dry_run,
+        wait,
+        f"Triggering Windows deployment for build {buildnumber}",
+    )
 
 
 @workflows.command("run-adhoc")
@@ -286,50 +222,34 @@ def run_adhoc(
         ce workflows run-adhoc --command "uname -a"
         ce workflows run-adhoc --interactive --timeout-minutes 60
     """
-    cmd = [
-        "gh",
-        "workflow",
-        "run",
-        "adhoc-command.yml",
-        "--field",
-        f"command={command}",
-        "--field",
-        f"interactive={'true' if interactive else 'false'}",
-        "--field",
-        f"timeout_minutes={timeout_minutes}",
-        "-R",
-        "github.com/compiler-explorer/infra",
-    ]
-
-    if dry_run:
-        print(" ".join(cmd))
+    if interactive:
+        announcement = "\n".join([
+            f"WARNING: Starting EXPENSIVE interactive session on linux-x64 (timeout: {timeout_minutes} minutes)",
+            "   This will consume runner resources until manually cancelled!",
+            "   SSH connection details will appear in the workflow logs.",
+            "   Only workflow trigger user can access the session.",
+            "",
+            "   TO STOP THE SESSION:",
+            "     1. Type 'exit' in SSH session (workflow continues running)",
+            "     2. Cancel the GitHub workflow (recommended - stops immediately)",
+            "     Don't wait for timeout",
+            "",
+            "   See docs/adhoc_runner_commands.md for detailed instructions",
+        ])
     else:
-        if interactive:
-            print(f"WARNING: Starting EXPENSIVE interactive session on linux-x64 (timeout: {timeout_minutes} minutes)")
-            print("   This will consume runner resources until manually cancelled!")
-            print("   SSH connection details will appear in the workflow logs.")
-            print("   Only workflow trigger user can access the session.")
-            print()
-            print("   TO STOP THE SESSION:")
-            print("     1. Type 'exit' in SSH session (workflow continues running)")
-            print("     2. Cancel the GitHub workflow (recommended - stops immediately)")
-            print("     Don't wait for timeout")
-            print()
-            print("   See docs/adhoc_runner_commands.md for detailed instructions")
-        else:
-            print(f"Running command on linux-x64: {command}")
-
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stdout:
-                print(result.stdout)
-            print("Workflow triggered successfully")
-
-            if wait:
-                wait_for_workflow_completion("infra", "adhoc-command.yml")
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
+        announcement = f"Running command on linux-x64: {command}"
+    _trigger_workflow(
+        "infra",
+        "adhoc-command.yml",
+        [
+            f"command={command}",
+            f"interactive={'true' if interactive else 'false'}",
+            f"timeout_minutes={timeout_minutes}",
+        ],
+        dry_run,
+        wait,
+        announcement,
+    )
 
 
 @workflows.command("status")
@@ -431,6 +351,31 @@ def list_workflows(cfg: Config):
     ]
     for workflow_file, description in ce_workflows:
         print(f"  {workflow_file}: {description}")
+
+
+def _trigger_workflow(repo: str, workflow: str, fields: list[str], dry_run: bool, wait: bool, announcement: str):
+    """Run `gh workflow run` with the given fields, or just print the command when dry_run is set."""
+    cmd = ["gh", "workflow", "run", workflow]
+    for field in fields:
+        cmd.extend(["--field", field])
+    cmd.extend(["-R", f"github.com/compiler-explorer/{repo}"])
+
+    if dry_run:
+        print(" ".join(cmd))
+        return
+
+    print(announcement)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        if result.stdout:
+            print(result.stdout)
+        print("Workflow triggered successfully")
+
+        if wait:
+            wait_for_workflow_completion(repo, workflow)
+    except subprocess.CalledProcessError as e:
+        print(f"Failed to trigger workflow: {e.stderr}", file=sys.stderr)
+        sys.exit(1)
 
 
 def wait_for_workflow_completion(repo: str, workflow: str):

@@ -1,0 +1,257 @@
+"""Running a command on the admin node through Systems Manager. See docs/admin_run.md."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import time
+from dataclasses import dataclass
+
+import requests
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+from lib.amazon import LazyObjectWrapper, boto3, dynamodb_client, ssm_client
+
+LOG_GROUP = "/ce/admin-run"
+# A channel of its own, so that alerts stay easy to see in theirs.
+_DISCORD_WEBHOOK_PARAM = "/admin/admin_run_discord_webhook_url"
+# JSON, from SSO username to Discord user id. Kept out of this public repository.
+_DISCORD_IDS_PARAM = "/admin/discord_user_ids"
+# Discord refuses messages over 2,000 characters.
+_MAX_ANNOUNCED_COMMAND = 1500
+_MAX_ANNOUNCED_REASON = 200
+_MAX_ANNOUNCED_NAME = 64
+# Each person's AI agent has an AWS user named after them: see terraform/agents.tf.
+_AGENT_SUFFIX = "-agent"
+# See events-lambda/admin-approvals.js, which runs an agent's command once someone has approved it.
+_APPROVALS_LAMBDA = "admin-approvals-request"
+_APPROVALS_TABLE = "admin-approvals"
+POLL_SECONDS = 5
+TIMEOUT_SECONDS = 12 * 60 * 60
+_FINISHED = {"Success", "Failed", "TimedOut", "Cancelled"}
+# How long a command that was just sent can take to show up.
+_APPEAR_SECONDS = 60
+# GetCommandInvocation returns at most this much of each stream.
+_MAX_STDOUT = 24000
+_MAX_STDERR = 8000
+_INFRA = "/home/ubuntu/infra"
+_ENVIRONMENT = [
+    "HOME=/home/ubuntu",
+    "USER=ubuntu",
+    "LOGNAME=ubuntu",
+    "SHELL=/bin/bash",
+    "LANG=C.UTF-8",
+    f"PATH={_INFRA}/.venv/bin:{_INFRA}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin",
+]
+
+# SendCommand has no idempotency token, so a retry after a lost reply could run the command twice.
+_ONCE = Config(retries={"total_max_attempts": 1})
+_send_client = LazyObjectWrapper(lambda: boto3.client("ssm", config=_ONCE))
+_ask_client = LazyObjectWrapper(lambda: boto3.client("lambda", config=_ONCE))
+
+
+@dataclass(frozen=True)
+class AdminRequest:
+    command: str
+    who: str
+    reason: str | None = None
+
+
+def _as_ubuntu(*args: str) -> str:
+    return shlex.join(["runuser", "-u", "ubuntu", "--", "env", "-i", *_ENVIRONMENT, *args])
+
+
+def build_script(request: AdminRequest) -> str:
+    """The script that Systems Manager runs as root: log and announce the command, then run it as ubuntu."""
+    log = shlex.join(["printf", "%s\\n", f"+ {request.command}"])
+    details = [f"--who={request.who}"]
+    if request.reason:
+        details.append(f"--reason={request.reason}")
+    # The time limit stops a slow announcement from holding up an urgent command.
+    announce = "timeout 30 " + _as_ubuntu("ce", "admin", "announce-run", *details)
+    run = _as_ubuntu("bash", "-c", request.command)
+    quoted = shlex.quote(request.command)
+    return "\n".join([
+        f"cd {_INFRA} || exit 1",
+        log,
+        f"post=$({announce} -- {quoted} </dev/null)",
+        f"{run} </dev/null",
+        "code=$?",
+        f'{announce} --exit-code "$code" --post "$post" -- {quoted} </dev/null',
+        'exit "$code"',
+    ])
+
+
+def caller_name() -> str:
+    """Who the current AWS credentials belong to, such as mattgodbolt-agent or an SSO user name."""
+    arn = boto3.client("sts").get_caller_identity()["Arn"]
+    return arn.rsplit("/", 1)[-1]
+
+
+def is_agent(who: str) -> bool:
+    return who.endswith(_AGENT_SUFFIX)
+
+
+def ask_for_approval(request: AdminRequest) -> str:
+    """Ask on Discord for approval of an agent's command, which runs it. Returns the id of the request."""
+    # Claude Code sets this variable in its cloud sessions.
+    where = "cloud" if os.environ.get("CLAUDE_CODE_REMOTE") == "true" else "local"
+    response = _ask_client.invoke(
+        FunctionName=_APPROVALS_LAMBDA,
+        Qualifier=request.who,
+        Payload=json.dumps({"command": request.command, "reason": request.reason, "where": where}),
+    )
+    answer = json.load(response["Payload"])
+    if "id" not in answer:
+        problem = answer.get("error") or answer.get("errorMessage")
+        raise RuntimeError(f"Couldn't ask for approval: {problem}")
+    return answer["id"]
+
+
+def wait_for_approval(request_id: str) -> str:
+    """Wait until someone approves a request, and return the Systems Manager id of its command."""
+    started_by = None
+    while True:
+        item = dynamodb_client.get_item(
+            TableName=_APPROVALS_TABLE, Key={"id": {"S": request_id}}, ConsistentRead=True
+        ).get("Item")
+        if not item:
+            raise RuntimeError(f"There is no request {request_id}")
+        if "command_id" in item:
+            return item["command_id"]["S"]
+        state = item["state"]["S"]
+        if state == "denied":
+            decided_by = item["decided_by"]["S"]
+            raise RuntimeError(f"{decided_by} said no, so this did not run")
+        if state == "approved" and not started_by:
+            started_by = time.time() + _APPEAR_SECONDS
+        if state == "failed" or (started_by and time.time() > started_by):
+            raise RuntimeError(
+                f"This was approved but MAY NOT HAVE STARTED. Look for {request_id} in the comments shown by: "
+                "aws ssm list-commands --max-items 5"
+            )
+        if state == "pending" and time.time() > int(item["expires_at"]["N"]) + _APPEAR_SECONDS:
+            raise RuntimeError("Nobody approved this within an hour, so it did not run")
+        time.sleep(POLL_SECONDS)
+
+
+def announcement(request: AdminRequest, exit_code: int | None, discord_ids: dict[str, str]) -> dict:
+    """The Discord message for a person's command that is starting, or has finished if there is an exit code."""
+    if exit_code is None:
+        status = "is running this on the admin node"
+    elif exit_code == 0:
+        status = "ran this on the admin node, and it worked"
+    else:
+        status = f"ran this on the admin node, and it FAILED with exit code {exit_code}"
+    known = request.who in discord_ids
+    who = f"<@{discord_ids[request.who]}>" if known else f"**{request.who[:_MAX_ANNOUNCED_NAME]}**"
+    text = f"{who} {status}"
+    if request.reason:
+        text += f". Reason: {request.reason[:_MAX_ANNOUNCED_REASON]}"
+    # Without backticks, the only code block is the command's.
+    text = " ".join(text.replace("`", "'").split())
+    # A zero-width space after each backtick stops the command from closing the code block.
+    command = request.command.replace("`", "`\u200b")
+    if len(command) > _MAX_ANNOUNCED_COMMAND:
+        command = command[:_MAX_ANNOUNCED_COMMAND] + "... (cut short)"
+    # Nobody is pinged, whatever the reason and the command contain.
+    return {"content": f"{text}\n```\n{command}\n```", "allowed_mentions": {"parse": []}}
+
+
+def _secret_parameter(name: str) -> str:
+    return ssm_client.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
+
+
+def parse_discord_ids(text: str) -> dict[str, str]:
+    """Check the stored Discord user ids. The errors never include the ids, as they reach a log."""
+    try:
+        ids = json.loads(text)
+    except json.JSONDecodeError:
+        ids = None
+    if not isinstance(ids, dict):
+        raise ValueError(f"{_DISCORD_IDS_PARAM} isn't a JSON object")
+    if not all(isinstance(value, str) and value.isascii() and value.isdecimal() for value in ids.values()):
+        raise ValueError(f"{_DISCORD_IDS_PARAM} needs a string of digits for every name")
+    return ids
+
+
+def announce(request: AdminRequest, exit_code: int | None, post: str | None) -> str:
+    """Post to Discord, or edit an earlier post, given its id. Returns the post's id."""
+    try:
+        message = announcement(request, exit_code, parse_discord_ids(_secret_parameter(_DISCORD_IDS_PARAM)))
+        webhook = _secret_parameter(_DISCORD_WEBHOOK_PARAM)
+        if post:
+            response = requests.patch(f"{webhook}/messages/{post}", json=message, timeout=10)
+        else:
+            # Without "wait", Discord doesn't return the post.
+            response = requests.post(
+                webhook, params={"wait": "true"}, json={"username": "ce admin run", **message}, timeout=10
+            )
+        if response.ok:
+            return response.json()["id"]
+        problem = f"HTTP {response.status_code}"
+    except (requests.RequestException, BotoCoreError, ClientError) as e:
+        # Only the type: the text of a requests error includes the webhook's secret address.
+        problem = type(e).__name__
+    except ValueError as e:
+        problem = str(e)
+    raise RuntimeError(f"Couldn't announce this on Discord: {problem}")
+
+
+def start_command(instance_id: str, request: AdminRequest) -> str:
+    """Start a command on the admin node, and return its Systems Manager id."""
+    if not request.command.strip():
+        raise ValueError("There is no command to run")
+    script = build_script(request)
+    if "{{" in script:
+        raise ValueError("Systems Manager would try to expand '{{', so the command and options can't contain it")
+    try:
+        response = _send_client.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script], "executionTimeout": [str(TIMEOUT_SECONDS)]},
+            # How long to wait for the node to pick the command up.
+            TimeoutSeconds=60,
+            CloudWatchOutputConfig={"CloudWatchLogGroupName": LOG_GROUP, "CloudWatchOutputEnabled": True},
+        )
+    except BotoCoreError as e:
+        raise RuntimeError(
+            f"No answer from Systems Manager, so the command MAY BE RUNNING ({e}). Before trying again, look for it "
+            f"with: aws ssm list-commands --instance-id {instance_id} --max-items 5"
+        ) from e
+    return response["Command"]["CommandId"]
+
+
+def _finished_invocation(command_id: str) -> dict:
+    for _ in range(_APPEAR_SECONDS // POLL_SECONDS):
+        invocations = ssm_client.list_command_invocations(CommandId=command_id)["CommandInvocations"]
+        if invocations:
+            break
+        time.sleep(POLL_SECONDS)
+    else:
+        raise RuntimeError(f"Systems Manager doesn't know of a command {command_id}")
+
+    while True:
+        result = ssm_client.get_command_invocation(CommandId=command_id, InstanceId=invocations[0]["InstanceId"])
+        if result["Status"] in _FINISHED:
+            return result
+        time.sleep(POLL_SECONDS)
+
+
+def wait_for_command(command_id: str) -> int:
+    """Wait for a command to finish, print its output, and return its exit code."""
+    result = _finished_invocation(command_id)
+    stdout, stderr = result["StandardOutputContent"], result["StandardErrorContent"]
+    for output in (stdout, stderr):
+        if output:
+            print(output)
+    if len(stdout) >= _MAX_STDOUT or len(stderr) >= _MAX_STDERR:
+        print(f"Output cut short; the rest is in the CloudWatch log group {LOG_GROUP}, streams {command_id}/...")
+    if result["Status"] == "Success":
+        return 0
+    exit_code = result["ResponseCode"]
+    print(f"The command did not succeed: {result['StatusDetails']}, exit code {exit_code}")
+    # -1 when it never ran or was stopped.
+    return exit_code if exit_code > 0 else 1

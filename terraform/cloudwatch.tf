@@ -2,6 +2,123 @@ data "aws_sns_topic" "alert" {
   name = "CompilerExplorerAlert"
 }
 
+# Everything that should reach a person publishes to this topic: its subscribers are the Discord
+# relay and the on-call integration (see grafana/oncall.tf).
+data "aws_iam_policy_document" "alert_topic" {
+  policy_id = "__default_policy_ID"
+
+  statement {
+    sid = "__default_statement_ID"
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    actions = [
+      "SNS:GetTopicAttributes",
+      "SNS:SetTopicAttributes",
+      "SNS:AddPermission",
+      "SNS:RemovePermission",
+      "SNS:DeleteTopic",
+      "SNS:Subscribe",
+      "SNS:ListSubscriptionsByTopic",
+      "SNS:Publish",
+      "SNS:Receive",
+    ]
+    resources = [data.aws_sns_topic.alert.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceOwner"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+
+  statement {
+    sid = "AWSBudgets-notification-1"
+    principals {
+      type        = "Service"
+      identifiers = ["budgets.amazonaws.com"]
+    }
+    actions   = ["SNS:Publish"]
+    resources = [data.aws_sns_topic.alert.arn]
+  }
+
+  statement {
+    sid = "EventBridgeRules"
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
+    }
+    actions   = ["SNS:Publish"]
+    resources = [data.aws_sns_topic.alert.arn]
+    # Any rule in this account: not every rule that alerts is defined in this repository.
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:aws:events:us-east-1:${data.aws_caller_identity.current.account_id}:rule/*"]
+    }
+  }
+
+  # Cost Anomaly Detection
+  statement {
+    sid = "AWSAnomalyDetectionSNSPublishingPermissions"
+    principals {
+      type        = "Service"
+      identifiers = ["costalerts.amazonaws.com"]
+    }
+    actions   = ["SNS:Publish"]
+    resources = [data.aws_sns_topic.alert.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "alert" {
+  arn    = data.aws_sns_topic.alert.arn
+  policy = data.aws_iam_policy_document.alert_topic.json
+}
+
+# Tell us when any one AWS service costs $100 or more above what is expected.
+resource "aws_ce_anomaly_monitor" "services" {
+  name              = "AWS services 100usd anomaly"
+  monitor_type      = "DIMENSIONAL"
+  monitor_dimension = "SERVICE"
+}
+
+resource "aws_ce_anomaly_subscription" "services" {
+  name             = "AWS services 100usd anomaly"
+  frequency        = "IMMEDIATE"
+  monitor_arn_list = [aws_ce_anomaly_monitor.services.arn]
+
+  subscriber {
+    type    = "SNS"
+    address = data.aws_sns_topic.alert.arn
+  }
+
+  threshold_expression {
+    dimension {
+      key           = "ANOMALY_TOTAL_IMPACT_ABSOLUTE"
+      match_options = ["GREATER_THAN_OR_EQUAL"]
+      values        = ["100.0"]
+    }
+  }
+
+  depends_on = [aws_sns_topic_policy.alert]
+}
+
+# These bring the hand-made monitor and subscription into state. Remove once applied.
+import {
+  to = aws_ce_anomaly_monitor.services
+  id = "arn:aws:ce::${data.aws_caller_identity.current.account_id}:anomalymonitor/1c620aa5-0616-4e62-a04e-0210c122a7dd"
+}
+
+import {
+  to = aws_ce_anomaly_subscription.services
+  id = "arn:aws:ce::${data.aws_caller_identity.current.account_id}:anomalysubscription/0b134453-cdda-46df-a673-9ad583b7df93"
+}
+
 locals {
   approx_monthly_budget = 3000
   alert_every           = 250
@@ -202,9 +319,16 @@ resource "aws_cloudwatch_metric_alarm" "efs_burst_credit" {
 # robust than conditional expressions for handling CloudWatch's quirky missing data
 # behavior while still detecting genuine issues when both ASGs persistently stop
 # reporting (since REPEAT will eventually become stale and indicate a real problem).
-resource "aws_cloudwatch_metric_alarm" "no_prod_nodes_blue_green" {
-  alarm_name          = "NoHealthyProdNodes"
-  alarm_description   = "Ensure there's at least one healthy node in production (blue-green)"
+resource "aws_cloudwatch_metric_alarm" "no_nodes_blue_green" {
+  for_each = {
+    "Prod"        = module.prod_blue_green.asg_names
+    "WinProd"     = module.winprod_blue_green.asg_names
+    "Gpu"         = module.gpu_blue_green.asg_names
+    "Aarch64Prod" = module.aarch64prod_blue_green.asg_names
+    "ProfileProd" = module.profileprod_blue_green.asg_names
+  }
+  alarm_name          = "NoHealthy${each.key}Nodes"
+  alarm_description   = "Ensure there's at least one healthy node in ${lower(each.key)} (blue-green)"
   evaluation_periods  = 1
   threshold           = 1
   comparison_operator = "LessThanThreshold"
@@ -225,7 +349,7 @@ resource "aws_cloudwatch_metric_alarm" "no_prod_nodes_blue_green" {
       stat        = "Minimum"
       period      = 60
       dimensions = {
-        AutoScalingGroupName = module.prod_blue_green.asg_names["blue"]
+        AutoScalingGroupName = each.value["blue"]
       }
     }
   }
@@ -238,10 +362,15 @@ resource "aws_cloudwatch_metric_alarm" "no_prod_nodes_blue_green" {
       stat        = "Minimum"
       period      = 60
       dimensions = {
-        AutoScalingGroupName = module.prod_blue_green.asg_names["green"]
+        AutoScalingGroupName = each.value["green"]
       }
     }
   }
+}
+
+moved {
+  from = aws_cloudwatch_metric_alarm.no_prod_nodes_blue_green
+  to   = aws_cloudwatch_metric_alarm.no_nodes_blue_green["Prod"]
 }
 
 # The non-browser rate limit exempts HTTP libraries, so this should never fire.

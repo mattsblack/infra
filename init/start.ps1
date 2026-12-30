@@ -1,3 +1,11 @@
+# ConfigureFirewall pins the allowlisted hostnames in the hosts file to whatever they resolve to,
+# and the hosts file survives a reboot. On an instance that is stopped and started rather than
+# replaced (the Windows runner) every later boot would otherwise reuse the first boot's
+# addresses, s3.amazonaws.com included, and the ping below never finishes once S3 retires that
+# address. Start from an empty file so each boot resolves afresh.
+Set-Content -Path "C:\Windows\System32\drivers\etc\hosts" -Value "# Rewritten at every boot by init/start.ps1" -Encoding ascii
+Clear-DnsClientCache
+
 do {
   $ping = test-connection -comp "s3.amazonaws.com" -count 1 -Quiet
 } until ($ping)
@@ -510,7 +518,8 @@ function AddToHosts {
 
 function AddConanToHostsAndFirewall {
     $hostname = "conan.compiler-explorer.com"
-    $ip = "18.160.18.12"
+    # The internal load balancer: conan_private_ip in terraform/conan_internal.tf.
+    $ip = "172.30.0.10"
 
     $content = Get-Content "C:\Windows\System32\drivers\etc\hosts"
     $content = $content,($ip + " " + $hostname)
@@ -541,11 +550,12 @@ function ConfigureSSH {
     $sshDir = "C:\ProgramData\ssh"
     New-Item -Path $sshDir -ItemType Directory -Force | Out-Null
 
-    Write-Host "Fetching authorized keys"
+    # Only the admin node's key, as on Linux: people reach machines through the admin node.
+    Write-Host "Fetching the admin node's key"
     $keyDir = "C:\tmp\auth_keys"
     Remove-Item -Path $keyDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -Path $keyDir -ItemType Directory -Force | Out-Null
-    aws s3 sync s3://compiler-explorer/authorized_keys $keyDir
+    aws s3 cp s3://compiler-explorer/authorized_keys/admin.key "$keyDir\admin.key"
 
     # sshd ignores a user's own .ssh/authorized_keys for members of the administrators group;
     # their keys have to live here instead. It also silently refuses the file if anyone other
@@ -619,7 +629,6 @@ function ConfigureFirewall {
     netsh advfirewall firewall add rule name="TCP Port 80" dir=in action=allow protocol=TCP localport=80 enable=yes
     netsh advfirewall firewall add rule name="TCP Port 80" dir=out action=allow protocol=TCP localport=80 enable=yes
 
-    netsh advfirewall firewall add rule name="allow nginx all" dir=out program="c:\nginx\nginx.exe" action=allow enable=yes
     netsh advfirewall firewall add rule name="allow node all" dir=in program="C:\Program Files\nodejs\node.exe" action=allow enable=yes
 
     netsh advfirewall firewall add rule name="agent-windows all out" dir=out program="C:\Program Files\Grafana Agent\agent-windows-amd64.exe" action=allow enable=yes
@@ -641,7 +650,7 @@ function ConfigureFirewall {
     netsh advfirewall firewall add rule name="Allow IP $ip out" dir=out remoteip="$ip" action=allow enable=yes
     netsh advfirewall firewall add rule name="Allow IP $ip in" dir=in remoteip="$ip" action=allow enable=yes
 
-    $restrict = ((GetLogHost), "ssm.us-east-1.amazonaws.com", "ssmmessages.us-east-1.amazonaws.com", "ec2messages.us-east-1.amazonaws.com", "s3.amazonaws.com", "s3.us-east-1.amazonaws.com", "compiler-explorer-logs.s3.us-east-1.amazonaws.com", "prometheus-us-central1.grafana.net")
+    $restrict = ((GetLogHost), "ssm.us-east-1.amazonaws.com", "ssmmessages.us-east-1.amazonaws.com", "ec2messages.us-east-1.amazonaws.com", "s3.amazonaws.com", "s3.us-east-1.amazonaws.com", "compiler-explorer-logs.s3.us-east-1.amazonaws.com", "prometheus-us-central1.grafana.net", "monitoring.us-east-1.amazonaws.com", "sqs.us-east-1.amazonaws.com", "events.compiler-explorer.com")
     foreach ($hostname in $restrict) {
         $ip = AddToHosts $hostname
         netsh advfirewall firewall add rule name="Allow IP for $hostname" dir=out remoteip="$ip" action=allow enable=yes

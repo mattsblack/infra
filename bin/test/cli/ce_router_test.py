@@ -7,6 +7,7 @@ import requests
 from click.testing import CliRunner
 from lib.cli.ce_router import (
     ce_router_healthcheck,
+    ce_router_login,
     ce_router_restart,
     compilation_path_patterns,
     enable,
@@ -121,19 +122,26 @@ class TestCompilationPathPatterns(unittest.TestCase):
     def test_prod_patterns_are_unprefixed(self):
         self.assertEqual(
             compilation_path_patterns("prod"),
-            ["/api/compiler/*/compile", "/api/compiler/*/cmake", "/api/compiler/*/build/*"],
+            ["/api/compiler/*/compile", "/api/compiler/*/cmake", "/api/compiler/*/build/*", "/api/job/*"],
         )
 
     def test_non_prod_patterns_are_prefixed(self):
         self.assertEqual(
             compilation_path_patterns("beta"),
-            ["/beta/api/compiler/*/compile", "/beta/api/compiler/*/cmake", "/beta/api/compiler/*/build/*"],
+            [
+                "/beta/api/compiler/*/compile",
+                "/beta/api/compiler/*/cmake",
+                "/beta/api/compiler/*/build/*",
+                "/beta/api/job/*",
+            ],
         )
 
     def test_patterns_fit_alb_limits(self):
         for env in ("prod", "staging", "beta"):
             patterns = compilation_path_patterns(env)
             self.assertLessEqual(len(patterns), 5, f"{env} exceeds the ALB match evaluations per rule limit")
+            wildcards = sum(pattern.count("*") for pattern in patterns)
+            self.assertLessEqual(wildcards, 5, f"{env} exceeds the ALB wildcards per rule limit")
             for pattern in patterns:
                 self.assertLessEqual(len(pattern), 128, f"{pattern} exceeds the ALB path pattern length limit")
 
@@ -178,7 +186,12 @@ class TestCERouterEnable(unittest.TestCase):
             Conditions=[
                 {
                     "Field": "path-pattern",
-                    "Values": ["/api/compiler/*/compile", "/api/compiler/*/cmake", "/api/compiler/*/build/*"],
+                    "Values": [
+                        "/api/compiler/*/compile",
+                        "/api/compiler/*/cmake",
+                        "/api/compiler/*/build/*",
+                        "/api/job/*",
+                    ],
                 }
             ],
         )
@@ -415,11 +428,8 @@ class TestFormatInstalledVersion(unittest.TestCase):
         self.assertIn("0.7.0", result)
         self.assertIn("latest release is 0.8.0", result)
 
-    def test_unknown_latest_is_noted(self):
-        self.assertIn("could not check", format_installed_version("0.8.0", None))
-
     def test_missing_version_file(self):
-        self.assertEqual(format_installed_version(None, "0.8.0"), "unknown")
+        self.assertEqual(format_installed_version("", "0.8.0"), "unknown")
 
 
 class TestIsHealthy(unittest.TestCase):
@@ -428,6 +438,9 @@ class TestIsHealthy(unittest.TestCase):
 
     def test_unhealthy(self):
         self.assertFalse(is_healthy('{"status": "unhealthy"}'))
+
+    def test_websocket_still_connecting(self):
+        self.assertFalse(is_healthy('{"status": "healthy", "websocket": "disconnected"}'))
 
     def test_bad_gateway_while_installing(self):
         self.assertFalse(is_healthy(BAD_GATEWAY))
@@ -446,6 +459,47 @@ class TestLatestCERouterRelease(unittest.TestCase):
     def test_github_failure_returns_none(self, mock_get):
         mock_get.side_effect = requests.ConnectionError("rate limited")
         self.assertIsNone(latest_ce_router_release())
+
+
+class TestCERouterLogin(unittest.TestCase):
+    def setUp(self):
+        self.runner = CliRunner()
+        self.cfg = Config(env=Environment.STAGING)
+        self.routers = {id: MagicMock(id=id, private_ip_address=f"10.0.1.{n}") for n, id in enumerate(["i-1", "i-2"])}
+
+    def login(self, args: list[str]):
+        """Run the command against two routers, and return its result and the ssh commands it ran."""
+        asg = {"Instances": [{"InstanceId": id} for id in self.routers]}
+        with (
+            patch("lib.cli.ce_router.as_client") as mock_as_client,
+            patch("lib.cli.ce_router.ec2") as mock_ec2,
+            patch("lib.ssh.running_on_ec2", return_value=True),
+            patch("lib.ssh.os.system") as mock_system,
+        ):
+            mock_as_client.describe_auto_scaling_groups.return_value = {"AutoScalingGroups": [asg]}
+            mock_ec2.Instance.side_effect = lambda id: self.routers[id]
+            result = self.runner.invoke(ce_router_login, args, obj=self.cfg)
+        return result, [call.args[0] for call in mock_system.call_args_list]
+
+    def test_login_connects_to_the_first_instance(self):
+        result, commands = self.login([])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].endswith(" ubuntu@10.0.1.0"), commands[0])
+
+    def test_login_connects_to_the_named_instance(self):
+        result, commands = self.login(["--instance-id", "i-2"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].endswith(" ubuntu@10.0.1.1"), commands[0])
+
+    def test_login_reports_an_unknown_instance(self):
+        result, commands = self.login(["--instance-id", "i-3"])
+
+        self.assertIn("Instance i-3 not found", result.output)
+        self.assertEqual(commands, [])
 
 
 class TestCERouterRestart(unittest.TestCase):
@@ -488,7 +542,7 @@ class TestCERouterRestart(unittest.TestCase):
 
         result = self.runner.invoke(ce_router_restart, ["--skip-confirmation"], obj=self.cfg)
 
-        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("latest release is 0.8.0", result.output)
 
     @patch("lib.cli.ce_router.time.monotonic")
@@ -502,10 +556,28 @@ class TestCERouterRestart(unittest.TestCase):
     ):
         mock_get_instances.return_value = [self.instance]
         mock_monotonic.side_effect = [0, 10, 1000]
-        mock_exec_remote.side_effect = [RuntimeError("connection refused"), BAD_GATEWAY, "0.7.0\n"]
+        mock_exec_remote.side_effect = [RuntimeError("connection refused"), BAD_GATEWAY, "0.8.0\n"]
 
         result = self.runner.invoke(ce_router_restart, ["--skip-confirmation"], obj=self.cfg)
 
-        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("UNHEALTHY", result.output)
-        self.assertIn("latest release is 0.8.0", result.output)
+
+    @patch("lib.cli.ce_router._get_ce_router_instances", return_value=[])
+    def test_restart_fails_if_there_is_nothing_to_restart(self, _mock_get_instances):
+        result = self.runner.invoke(ce_router_restart, ["--skip-confirmation"], obj=self.cfg)
+
+        self.assertEqual(result.exit_code, 1, result.output)
+
+    @patch("lib.cli.ce_router.latest_ce_router_release", return_value=None)
+    @patch("lib.cli.ce_router.exec_remote_all")
+    @patch("lib.cli.ce_router._get_ce_router_instances")
+    def test_restart_does_nothing_if_the_latest_release_is_unknown(
+        self, mock_get_instances, mock_exec_remote_all, _mock_latest
+    ):
+        mock_get_instances.return_value = [self.instance]
+
+        result = self.runner.invoke(ce_router_restart, ["--skip-confirmation"], obj=self.cfg)
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        mock_exec_remote_all.assert_not_called()

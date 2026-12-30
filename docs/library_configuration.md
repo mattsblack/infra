@@ -17,7 +17,7 @@ interpolation, installer types), see [ce_install_yaml.md](ce_install_yaml.md).
 
 ```yaml
 libraries:
-  <language>:          # c++, c, rust, fortran, go, android-java
+  <language>:          # c++, c, cuda, d, rust, fortran, go, android-java, ...
     <library-id>:
       type: <installer-type>
       build_type: <build-system>
@@ -48,6 +48,7 @@ These apply to all library entries regardless of language or build system.
 | `depends` | list | | Other installables this library requires, e.g. `libraries/c++/openssl 1_1_1g`. Resolved paths available as `%DEP0%`, `%DEP1%`, etc. |
 | `if` | string | | Conditional flag. Library is only installed when `--enable <flag>` is passed. Common values: `nightly`, `non-free`. |
 | `install_always` | bool | `false` | Force reinstall every time (bypasses check_file/check_exe). |
+| `library_name` | string | (the library's group) | Name the library is built and published to conan under, which CE looks it up by. Only needed when built versions sit in a subgroup, as EASTL's do under `eastl.built`. |
 
 ## Library Types
 
@@ -152,9 +153,9 @@ prebuild_script:
   - tar -xzf curl.tgz
 ```
 
-The tarball contains the Conan package layout (`lib/`, `include/`, etc.). This
-works because `curl` uses both `lib_type: cshared` and `package_install: true`,
-so its Conan package includes headers alongside the `.so`.
+The tarball contains the Conan package layout. For `curl` that is only `lib/`,
+because it doesn't set `package_install: true`, so `http_client` takes the headers
+from the installed library in `/opt/compiler-explorer/libs/curl`.
 
 #### `cshared` configuration requirements
 
@@ -171,8 +172,7 @@ Current `cshared` libraries:
 
 | Library | Compiler | Also uses `package_install` |
 |---|---|---|
-| `curl` | `clang1400` | yes |
-| `icu` | `g102` | yes |
+| `curl` | `clang1400` | no |
 | `pcre2` | `g105` | yes |
 | `sqlite` | `g102` | no |
 
@@ -220,6 +220,7 @@ from the library's YAML dict.
 | Property | Type | Default | Description |
 |---|---|---|---|
 | `extra_cmake_arg` | list | `[]` | Additional arguments passed to `cmake`. Supports build-time variable expansion. |
+| `build_types` | list | `[Debug]` | Build types to build and publish, each as its own conan package (`build_type=<name>`): `Debug` and/or `Release`. CMake libraries build CMake's own configuration of that name, so they get whatever CMake and their CMakeLists.txt ask for (CMake's defaults are `-g` for Debug and `-O3 -DNDEBUG` for Release); the builder's flags plus `-g` seed the config-independent `CMAKE_<LANG>_FLAGS` through `CMAKE_<LANG>_FLAGS_INIT`, so CMake still adds its platform defaults. Make libraries have no build type, so they get `-g` (Debug) or `-O2 -g -DNDEBUG` (Release) ahead of the builder's `CXXFLAGS`/`CFLAGS`. `-g` is always there because CE needs the debug info and it doesn't change code generation. MSVC on Windows always builds `Release` only, and likewise seeds `CMAKE_<LANG>_FLAGS_INIT` (without `-g`), so it keeps CMake's `/MD /O2 /Ob2 /DNDEBUG`. CE links the Debug package unless the compile request asks for Release per library. Prefer this to `-DCMAKE_BUILD_TYPE` in `extra_cmake_arg`, which would publish a package labelled with the wrong build type. |
 | `extra_make_arg` | list | `[]` | Additional arguments passed to `make` or `ninja`. |
 | `make_targets` | list | `[]` | Specific build targets (e.g. `all`, `bal`, `bsl`). If empty, builds the default target. |
 | `make_utility` | string | `make` | Build tool: `make` or `ninja`. |
@@ -270,7 +271,7 @@ PowerShell variant for Windows builds.
 Scripts are lists of shell commands (or PowerShell commands for `_pwsh` variants).
 
 Build-time variable expansion is available in `prebuild_script` and
-`postbuild_script`:
+`postbuild_script`, with `build_type: cmake` or `make`:
 
 | Variable | Description |
 |---|---|
@@ -282,7 +283,6 @@ Build-time variable expansion is available in `prebuild_script` and
 | `%stdver%` | C++ standard version |
 | `%buildos%` | Build OS (`Linux` or `Windows`) |
 | `%buildtype%` | Build configuration (Release/Debug) |
-| `%extraflags%` | Extra flags collection for this build |
 
 Writing a variable as `%name?%` makes the whole line conditional: if the value is
 empty, the line is dropped from the generated build script instead of expanding
@@ -297,7 +297,6 @@ available here. They are substituted at installable level, in `after_stage_scrip
 | Property | Type | Default | Description |
 |---|---|---|---|
 | `copy_files` | list | `[]` | Conan `self.copy(...)` lines for custom file packaging. |
-| `requires_tree_copy` | bool | `false` | Copy full source tree into build folder. Required for FPM builds that modify files in place. |
 
 ### `package_install` in depth
 
@@ -378,10 +377,9 @@ headers that are not in the original source:
    files. The original source layout does not match what consumers expect to
    `#include`.
 
-3. **`cshared` libraries consumed by other builds.** Libraries downloaded via
-   `downloadcshared` (e.g. curl used by Fortran http_client) need generated or
-   restructured headers alongside the `.so` in the tarball. That only happens
-   with `package_install: true`.
+3. **`cshared` libraries consumed by other builds.** If a build that downloads
+   the library via `downloadcshared` needs its headers alongside the `.so` in the
+   tarball, that only happens with `package_install: true`.
 
 Do not use it when:
 
@@ -390,7 +388,7 @@ Do not use it when:
 - The library produces only a `.a` or `.so` with no generated headers (the
   `find` fallback is sufficient and produces a smaller Conan package).
 
-Libraries using `package_install: true`: abseil, bde, boost_bin, cpptrace, curl,
+Libraries using `package_install: true` include abseil, bde, boost_bin, cpptrace,
 hpx, icu, kokkos, liblzma, mfem, pcre2, qt, re2, zlib, and some nightly entries.
 
 ## Source Fetch Properties
@@ -414,9 +412,9 @@ These control how source code is downloaded. Applicable properties depend on the
 | Property | Type | Default | Description |
 |---|---|---|---|
 | `url` | string | (required) | Download URL. Supports `{{name}}` interpolation. |
-| `compression` | string | `gz` | Archive compression: `gz`, `xz`, `bz2`. |
+| `compression` | string | (required) | Archive compression: `gz`, `xz`, `bz2`, `zstd`, `tar`, `zip`. |
 | `untar_dir` | string | | Directory name after extraction. |
-| `dir` | string | | Installation directory. |
+| `dir` | string | (required) | Installation directory. |
 | `extract_only` | string | | Only extract this subdirectory from the archive. |
 | `strip_components` | int | `0` | Strip leading path components from tar. |
 
@@ -425,8 +423,8 @@ These control how source code is downloaded. Applicable properties depend on the
 | Property | Type | Default | Description |
 |---|---|---|---|
 | `url` | string | (required) | Download URL. |
-| `dir` | string | | Install directory. |
-| `filename` | string | | Filename to save as. |
+| `dir` | string | (required) | Install directory. |
+| `filename` | string | (required) | Filename to save as. |
 
 ## Language-Specific Configuration
 
@@ -515,17 +513,22 @@ serde:
   type: cratesio
 ```
 
+Crates are built with `--all-features`, falling back to the default features if
+that fails. When a feature needs something the compile environment lacks (such as
+`pyarrow`, which links against libpython), list the features to build instead in
+`cargo_features`. They are added to the crate's default features and must exist
+in every target version.
+
 ### Fortran Libraries
 
-All Fortran libraries use `type: github` and `build_type: fpm`. All require
-`requires_tree_copy: true` because FPM modifies files in place during builds.
+All Fortran libraries use `type: github` and `build_type: fpm`. The
+builder always copies the source tree, because FPM modifies files in place during builds.
 
 ```yaml
 json_fortran:
   build_type: fpm
   check_file: fpm.toml
   repo: jacobwilliams/json-fortran
-  requires_tree_copy: true
   targets:
     - 8.3.0
   type: github
@@ -544,7 +547,6 @@ http_client:
     - cp lib/libcurl-d.so lib/libcurl.so
     - export FPM_CFLAGS="-I/opt/compiler-explorer/libs/curl/7.83.1/include"
   repo: fortran-lang/http-client
-  requires_tree_copy: true
   target_prefix: v
   targets:
     - 0.1.0
@@ -650,10 +652,19 @@ When a build fails, the Conan proxy records the failure so the same build is not
 re-attempted on subsequent runs. This avoids wasting time on known-broken
 configurations.
 
-The failure check uses the library name, version, commit hash, compiler, and
-architecture as a composite key. A build is only skipped if the commit hash
-matches the one that failed -- so a new commit to the library source
-automatically allows a retry.
+The failure check uses the library name and version, the compiler and its
+version, the architecture, the C++ standard library and the compiler flags as a
+composite key, and also compares the library commit that failed with the one
+being built. A failure on the same commit always counts. A failure on another
+commit counts until the commit it failed on is a week older (by commit date)
+than the current one, so a nightly library, which gets a new commit most days,
+retries each failing compiler about once a week rather than every night. A
+library that changes less often than that retries at its next commit.
+
+A retry that fails again is logged and counted as skipped, not failed, so a known
+failure doesn't fail the run again. A build forced with `--force` or `--buildfor`
+always counts its failures. Debug and Release builds share one record, so if the
+Debug retry succeeds, a Release failure after it counts as new.
 
 To manually clear failure records and force a retry, use `ce_install build-status`:
 
@@ -697,7 +708,7 @@ Properties support Jinja2-style `{{variable}}` expansion. Common variables:
 |---|---|
 | `bin/yaml/libraries.yaml` | All library definitions |
 | `bin/lib/library_build_config.py` | `LibraryBuildConfig` -- parses and validates build properties |
-| `bin/lib/library_builder.py` | C++ builder (cmake/make) |
+| `bin/lib/library_builder.py` | C++ builder (cmake/make), and the base class of all the builders |
 | `bin/lib/rust_library_builder.py` | Rust builder (cargo) |
 | `bin/lib/fortran_library_builder.py` | Fortran builder (fpm) |
 | `bin/lib/go_library_builder.py` | Go builder (GOCACHE delta capture) |
