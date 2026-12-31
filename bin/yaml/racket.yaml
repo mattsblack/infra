@@ -3,20 +3,19 @@ compilers:
     type: script
     check_exe: bin/racket --version
     dir: racket/racket-{{name}}
+    installer: x86_64-linux-cs
+    # Versions before 8.6 don't look for libssl.so.3, so `raco` can't download the `disassemble` package itself
+    disassemble_commit: b69e5af6e9b70e910eeba85deb9f4d5ddf77a3c5
+    disassemble_collections: disassemble machine-code
     fetch:
-      - https://download.racket-lang.org/releases/{{name}}/installers/racket-{{name}}-x86_64-linux-cs.sh racket-{{name}}.sh
+      - https://download.racket-lang.org/releases/{{name}}/installers/racket-{{name}}-{{installer}}.sh racket-{{name}}.sh
+      - https://github.com/samth/disassemble/archive/{{disassemble_commit}}.tar.gz disassemble.tar.gz
     script: |
       sh racket-{{name}}.sh --in-place --dest ./racket/racket-{{name}}
-      racket/racket-{{name}}/bin/raco pkg install -i --deps force --no-setup disassemble
-      racket/racket-{{name}}/bin/raco setup --no-docs disassemble machine-code
+      tar -xzf disassemble.tar.gz --strip-components=1
+      mv {{disassemble_collections}} racket/racket-{{name}}/collects/
+      racket/racket-{{name}}/bin/raco make racket/racket-{{name}}/collects/disassemble/main.rkt
     targets:
-      - "9.3"
-      - "9.2"
-      - "9.1"
-      - "9.0"
-      - name: "8.18"
-        fetch:
-          - https://download.racket-lang.org/installers/{{name}}/racket-{{name}}-x86_64-linux-buster-cs.sh racket-{{name}}.sh
       - "8.17"
       - "8.16"
       - "8.15"
@@ -39,143 +38,65 @@ compilers:
       - "7.9"
       - "7.8"
       - "7.7"
-      - "7.6"
-      - "7.5"
-      - "7.4"
-      - name: "7.3"
-        fetch: &racket_linux
-          - https://download.racket-lang.org/installers/{{name}}/racket-{{name}}-x86_64-linux.sh racket-{{name}}.sh
-      - name: "7.2"
-        fetch: *racket_linux
-      - name: "7.1"
-        fetch: *racket_linux
-      - name: "7.0"
-        fetch: *racket_linux
-      - name: "6.12"
-        fetch: *racket_linux
-        script: &racket_script_bc_disassemble |
-          sh racket-{{name}}.sh --in-place --dest ./racket/racket-{{name}}
-          racket/racket-{{name}}/bin/raco pkg install -i --deps force --no-setup github://github.com/samth/disassemble/00d2980ae1f2bdb09c74c1a069c3812b1e9ad0e5
-          racket/racket-{{name}}/bin/raco setup --no-docs disassemble
-      - name: "6.11"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.10.1"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.10"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.9"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.8"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.7"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.6"
-        fetch: *racket_linux
-        script: *racket_script_bc_disassemble
-      - name: "6.5"
-        fetch: *racket_linux
-        script: &racket_script_bc_no_ssl |
-          sh racket-{{name}}.sh --in-place --dest ./racket/racket-{{name}}
-          mkdir -p ./racket/racket-{{name}}/collects/disassemble
-          curl -fsSL https://github.com/samth/disassemble/archive/00d2980ae1f2bdb09c74c1a069c3812b1e9ad0e5.tar.gz | tar -xz --strip-components=1 -C ./racket/racket-{{name}}/collects/disassemble
-      - name: "6.4"
-        fetch: &racket_precise
-          - https://download.racket-lang.org/installers/{{name}}/racket-{{name}}-x86_64-linux-ubuntu-precise.sh racket-{{name}}.sh
-        script: *racket_script_bc_no_ssl
-      - name: "6.3"
-        fetch: *racket_precise
-        script: *racket_script_bc_no_ssl
-      - name: "6.2.1"
-        fetch: *racket_precise
-        script: *racket_script_bc_no_ssl
-      - name: "6.2"
-        fetch: *racket_precise
-        script: *racket_script_bc_no_ssl
-      - name: "6.1.1"
-        fetch: *racket_precise
-        script: *racket_script_bc_no_ssl
-      - name: "6.1"
-        fetch: *racket_precise
-        script: *racket_script_bc_no_ssl
-      - name: "6.0.1"
-        fetch: *racket_precise
-        script: &racket_script_bc_interactive |
-          mkdir -p ./racket
-          printf 'no\n./racket/racket-{{name}}\n\n' | sh racket-{{name}}.sh
-          mkdir -p ./racket/racket-{{name}}/collects/disassemble
-          curl -fsSL https://github.com/samth/disassemble/archive/00d2980ae1f2bdb09c74c1a069c3812b1e9ad0e5.tar.gz | tar -xz --strip-components=1 -C ./racket/racket-{{name}}/collects/disassemble
-      - name: "6.0"
-        fetch: *racket_precise
-        script: *racket_script_bc_interactive
-      - name: "5.93"
-        fetch: &racket_quantal
-          - https://download.racket-lang.org/installers/{{name}}/racket-{{name}}-x86_64-linux-ubuntu-quantal.sh racket-{{name}}.sh
-        script: *racket_script_bc_interactive
-      - name: "5.92"
-        fetch: *racket_quantal
-        script: *racket_script_bc_interactive
-      - name: "5.3.6"
-        fetch: &racket_precise_bin
-          - https://download.racket-lang.org/installers/{{name}}/racket/racket-{{name}}-bin-x86_64-linux-ubuntu-precise.sh racket-{{name}}.sh
-        script: *racket_script_bc_interactive
-      - name: "5.3.5"
-        fetch: *racket_precise_bin
-        script: *racket_script_bc_interactive
-      - name: "5.3.4"
-        fetch: &racket_squeeze
-          - https://download.racket-lang.org/installers/{{name}}/racket/racket-{{name}}-bin-x86_64-linux-debian-squeeze.sh racket-{{name}}.sh
-        script: *racket_script_bc_interactive
-      - name: "5.3.3"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.3.2"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.3.1"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.3"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.2.1"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.2"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.1.3"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.1.2"
-        fetch: *racket_squeeze
-        script: *racket_script_bc_interactive
-      - name: "5.1.1"
-        fetch: &racket_f14
-          - https://download.racket-lang.org/installers/{{name}}/racket/racket-{{name}}-bin-x86_64-linux-f14.sh racket-{{name}}.sh
-        script: *racket_script_bc_interactive
-      - name: "5.1"
-        fetch: *racket_f14
-        script: *racket_script_bc_interactive
-      - name: "5.0.2"
-        fetch: &racket_f7
-          - https://download.racket-lang.org/installers/{{name}}/racket/racket-{{name}}-bin-x86_64-linux-f7.sh racket-{{name}}.sh
-        script: *racket_script_bc_interactive
-      - name: "5.0.1"
-        fetch: *racket_f7
-        script: *racket_script_bc_interactive
-      - name: "5.0"
-        fetch: *racket_f7
-        script: *racket_script_bc_interactive
+    buster:
+      installer: x86_64-linux-buster-cs
+      targets:
+        - "9.4"
+        - "9.3"
+        - "9.2"
+        - "9.1"
+        - "9.0"
+        - "8.18"
+    cs_before_7_7:
+      # Later commits need code inspector support that these versions lack
+      disassemble_commit: &disassemble_january_2020 bbc4f375937e6ae2b7110f9dacdd9dd06fc4020f
+      disassemble_collections: disassemble
+      targets:
+        - "7.6"
+        - "7.5"
+        - "7.4"
+    bc:
+      installer: x86_64-linux
+      disassemble_commit: *disassemble_january_2020
+      disassemble_collections: disassemble
+      targets:
+        - "7.3"
+        - "7.2"
+        - "7.1"
+        - "7.0"
+    bc_before_7_0:
+      installer: x86_64-linux
+      # Later commits need racket/linklet, which these versions lack
+      disassemble_commit: &disassemble_2017 00d2980ae1f2bdb09c74c1a069c3812b1e9ad0e5
+      disassemble_collections: disassemble
+      targets:
+        - "6.12"
+        - "6.11"
+        - "6.10.1"
+        - "6.10"
+        - "6.9"
+        - "6.8"
+        - "6.7"
+        - "6.6"
+        - "6.5"
+    bc_before_6_5:
+      installer: x86_64-linux-ubuntu-precise
+      disassemble_commit: *disassemble_2017
+      disassemble_collections: disassemble
+      targets:
+        - "6.4"
+        - "6.3"
+        - "6.2.1"
+        - "6.2"
+        - "6.1.1"
+        - "6.1"
     nightly:
       if: nightly
       install_always: true
       fetch:
         - https://users.cs.utah.edu/plt/snapshots/current/installers/racket-current-x86_64-linux-jammy.sh racket-{{name}}.sh
+      script: |
+        sh racket-{{name}}.sh --in-place --dest ./racket/racket-{{name}}
+        racket/racket-{{name}}/bin/raco pkg install -i --auto disassemble
       targets:
         - nightly
