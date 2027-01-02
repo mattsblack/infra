@@ -182,7 +182,7 @@ resource "aws_route53_record" "dmarc-compiler-explorer-com" {
   zone_id = module.compiler-explorer-com.zone_id
   ttl     = 3600
   type    = "TXT"
-  records = ["v=DMARC1; p=quarantine; rua=mailto:matt+dmarc@compiler-explorer.com"]
+  records = ["v=DMARC1; p=reject; rua=mailto:matt+dmarc@compiler-explorer.com"]
 }
 
 resource "aws_route53_record" "api-compiler-explorer-com" {
