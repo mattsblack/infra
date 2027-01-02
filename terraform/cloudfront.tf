@@ -869,6 +869,7 @@ resource "aws_wafv2_ip_set" "banned-ipv4" {
   ip_address_version = "IPV4"
   addresses = [
     "104.32.46.240/28", // Anomalous behaviour; flood of long-running executions on 2026/12/05
+    "34.128.76.247/32", // Flood of scanning requests on 2027/01/02
   ]
 }
 
